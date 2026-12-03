@@ -1,2 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Shell scripts must keep LF endings everywhere (a CRLF checkout on Windows/WSL breaks bash)
+*.sh           text eol=lf
+bin/wikirandom text eol=lf

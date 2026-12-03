@@ -1,0 +1,5 @@
+# the tooling that records docs/demo.gif (kept locally, not part of the project)
+docs/demo/
+
+# macOS Finder metadata
+.DS_Store

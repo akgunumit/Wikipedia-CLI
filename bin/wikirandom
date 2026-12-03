@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# A Wikipedia reader for the terminal, made for iTerm2: random, themed, similar, trending or
-# searched articles with their pictures and tables, read aloud on request. (wikirandom; rename
-# it at will.)
+# A Wikipedia reader for the terminal: random, themed, similar, trending or searched articles
+# with their pictures and tables, read aloud on request. iTerm2 and WezTerm show the pictures
+# themselves; kitty and Ghostty (in their own format) and other terminals (in characters) through
+# chafa. https://github.com/akgunumit/Wikipedia-CLI
 #
 # Usage:
 #   ./wikirandom.sh                        a random article
@@ -19,6 +20,8 @@
 #   ./wikirandom.sh --clear-history        empty the history
 #   ./wikirandom.sh --setup-voice piper    install a natural voice now (piper or kokoro)
 #   ./wikirandom.sh --doctor               describe the environment (when something looks wrong)
+#   ./wikirandom.sh --update               get the latest version (when installed by install.sh)
+#   ./wikirandom.sh --uninstall [--purge]  remove it; --purge: settings, history, bookmarks, voices too
 #   ./wikirandom.sh --help                 this help, then the configuration in effect
 #
 # Keys:
@@ -40,7 +43,7 @@
 #   R                radio: read aloud and move on to the next article by itself
 #   a                autoplay on/off (asks: random or similar); any key holds the current article
 #   c                settings         l  open in the browser        y  copy the link
-#   ?                this list        q  quit
+#   ?                this list        q  quit                       Ctrl-L  draw the screen again
 #
 # Settings are edited with "c" and stored in ~/.config/wikirandom/config (shell syntax; the same
 # names work as environment variables):
@@ -88,13 +91,19 @@
 #                              so has the command line: --clear-history
 #   WIKI_THEMES_FILE=...       your own theme list, one per line (~/.config/wikirandom/themes)
 #   WIKI_ACCENT=110            accent colour, 0-255          NO_COLOR=1  no colours
+#   WIKI_BACKGROUND=auto       "light" or "dark" background, if titles and lists come out unreadable
+#                              (auto: from COLORFGBG, or asked to the terminal)
 #   WIKI_IMG_WIDTH=40          one column: width of the main picture, in cells
-#   WIKI_IMAGE_PROTOCOL=auto   iterm, chafa or none (auto-detected)
+#   WIKI_IMAGE_PROTOCOL=auto   iterm, kitty, chafa or none. auto: iterm in iTerm2 and WezTerm, kitty
+#                              in kitty and Ghostty, chafa (pictures in characters) elsewhere, none
+#                              into a file or a pipe
+#   WIKI_COLOR=1               keep the colours and the character pictures in a file or a pipe
+#                              (for less -R); by default what goes there is plain text
 #   WIKI_CELL_RATIO=2.1        height/width of a character cell, if pictures leave gaps
 #   WIKI_TTS=say|piper|kokoro|espeak-ng|cmd   voice engine (the first r asks). Kokoro speaks English,
-#                              Spanish, French, Hindi, Italian, Japanese, Portuguese and Chinese:
-#                              for another language (--lang=tr…) Piper reads instead, installed
-#                              on first use, or an Apple voice when Piper has none either
+#                              Spanish, French, Hindi, Italian, Portuguese and Chinese: for another
+#                              language (--lang=tr…) Piper reads instead, installed on first use,
+#                              or an Apple voice or espeak-ng when Piper has none either
 #   WIKI_VOICE / WIKI_PIPER_VOICE / WIKI_KOKORO_VOICE   the voice, chosen in the settings
 #   WIKI_TTS_RATE=180          reading speed, words per minute (+ and − while reading)
 #   WIKI_TTS_PRELOAD=1         Kokoro takes a few seconds to load into memory at every start (it is
@@ -106,38 +115,71 @@
 #   WIKI_TTS_CMD='...'         for WIKI_TTS=cmd: a command that speaks the sentence on its stdin
 #   WIKI_DEBUG=1               log requests to ~/.cache/wikirandom/debug.log
 #
-# Everything it needs is installed on first use, with Homebrew (HOMEBREW_NO_AUTO_UPDATE=1) or
-# apt: a current bash (macOS ships bash 3.2 from 2007), jq, and for the natural voices a private
-# Python environment in ~/.local/share/wikirandom/venv.
+# install.sh puts it in ~/.wikirandom/bin with what it needs: a current bash (macOS ships bash 3.2
+# from 2007), curl, jq, perl, and chafa for the pictures. Whatever is still missing is offered when
+# it is first needed, with the package manager of the system (Homebrew, apt, dnf, pacman, zypper,
+# apk…): the command is shown and runs only if you say yes. The natural voices go into a private
+# Python environment in ~/.local/share/wikirandom/venv; they need Python 3.10-3.12 (Piper on Linux:
+# up to 3.14), or uv, which brings its own and is offered (into ~/.local/share/wikirandom/uv).
 
-version="4.5"
+version="4.6"
+install_cmd='curl -fsSL https://raw.githubusercontent.com/akgunumit/Wikipedia-CLI/main/install.sh | sh'
+
+# started by sh, dash, zsh… or by bash in POSIX mode (where bash < 5.1 refuses "< <(…)"): bash it is
+case "${BASH_VERSION:-}:${SHELLOPTS:-}" in
+  :*|*posix*)
+    _f=$0; [ -n "${BASH_VERSION:-}" ] && eval '_f=${BASH_SOURCE[0]:-}'
+    case $- in *s*) _f= ;; esac                                 # read from a pipe
+    if [ -f "$_f" ] && [ -z "${WIKI_BASH_EXEC:-}" ]; then
+      WIKI_BASH_EXEC=1; export WIKI_BASH_EXEC; unset POSIXLY_CORRECT
+      for _b in "$(command -v bash 2>/dev/null)" /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash /usr/bin/bash /bin/bash; do
+        [ -n "$_b" ] && [ -x "$_b" ] && exec "$_b" "$_f" "$@"
+      done
+    fi
+    if [ -f "$_f" ]; then echo "wikirandom is a bash script: install bash, then start it with: bash $_f" >&2
+    else echo "wikirandom runs from a file, not piped into a shell. To install it: $install_cmd" >&2; fi
+    exit 1 ;;
+esac
+[[ -n "${BASH_SOURCE[0]:-}" ]] || { echo "wikirandom runs from a file, not piped into bash. To install it: $install_cmd" >&2; exit 1; }
+unset WIKI_BASH_EXEC
 self="${BASH_SOURCE[0]:-$0}"
+argv=("$@")                     # the command line, to start again under a newer bash (offer_bash)
+# the folder the program really is in (symlinks followed): install.sh keeps a jq and its receipt there
+self_dir=""; _f=$self; _n=0
+while [[ -L "$_f" ]] && (( _n++ < 40 )) && _t=$(readlink "$_f"); do
+  case "$_t" in /*) _f=$_t ;; *) [[ "$_f" == */* ]] && _t=${_f%/*}/$_t; _f=$_t ;; esac
+done
+[[ -f "$_f" ]] && { [[ "$_f" == /* ]] || _f=$PWD/${_f#./}; self_dir=${_f%/*}; }
 
 # --- run under a current bash -------------------------------------------------------------------
-if [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] && [ -z "${WIKI_NO_REEXEC:-}" ]; then
-  _newer_bash() { [ -x "$1" ] && "$1" -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null; }
-  for _b in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+# macOS ships bash 3.2, where Esc answers after a second: a bash >= 4.1 that is already there
+# (Homebrew, MacPorts, Nix, anywhere in PATH) is used instead. Installing one is only offered, in
+# main (offer_bash).
+_newer_bash() { [[ -x "$1" ]] && "$1" -c '(( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 401 ))' 2>/dev/null; }
+if (( BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 401 )) && [[ -z "${WIKI_NO_REEXEC:-}" && -f "$self" ]]; then
+  for _b in /opt/homebrew/bin/bash /usr/local/bin/bash /opt/local/bin/bash; do
     if _newer_bash "$_b"; then export WIKI_NO_REEXEC=1; exec "$_b" "$self" "$@"; fi
   done
-  if command -v brew >/dev/null 2>&1; then
-    echo "wikirandom: installing a current bash with Homebrew (first time only)…" >&2
-    HOMEBREW_NO_AUTO_UPDATE=1 brew install bash >&2
-    _b="$(brew --prefix 2>/dev/null)/bin/bash"
+  _p=$PATH:
+  command -v brew >/dev/null 2>&1 && _p=$(brew --prefix 2>/dev/null)/bin:$_p      # Homebrew elsewhere (~/homebrew…)
+  while [[ -n "$_p" ]]; do
+    _b=${_p%%:*}/bash; _p=${_p#*:}
     if _newer_bash "$_b"; then export WIKI_NO_REEXEC=1; exec "$_b" "$self" "$@"; fi
-    echo "wikirandom: could not get a newer bash, continuing with $BASH_VERSION" >&2
-  fi
+  done
 fi
 
 set -o pipefail
 [[ -n "${WIKI_STRICT:-}" ]] && set -u
-modern=0; (( BASH_VERSINFO[0] >= 4 )) && modern=1
+modern=0; (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 1) )) && modern=1   # read -N: 4.1
 if (( modern )); then esc_t=0.05; tick_t=0.5; ask_t=0.3; else esc_t=1; tick_t=1; ask_t=1; fi
 
-# string lengths and cuts must count characters, not bytes
+# string lengths and cuts must count characters, not bytes. Each candidate is tried on bash itself:
+# no "locale -a | grep -q" (under pipefail grep's early exit kills locale: SIGPIPE, status 141),
+# and no "locale" command needed (Alpine has none; musl takes any name but C/POSIX as UTF-8)
 case "$(locale charmap 2>/dev/null)" in
   UTF-8|utf-8|utf8) ;;
   *) for _l in en_US.UTF-8 C.UTF-8; do
-       if locale -a 2>/dev/null | grep -qiE "^${_l%.*}\.utf-?8$"; then export LC_ALL="$_l"; break; fi
+       if LC_ALL=$_l "$BASH" -c "_x=é; (( \${#_x} == 1 ))" 2>/dev/null; then export LC_ALL="$_l"; break; fi
      done ;;
 esac
 
@@ -151,7 +193,12 @@ venv_dir="$data_dir/venv"
 install_log="$cache_dir/install.log"
 debug_log="$cache_dir/debug.log"
 piper_dir="$cache_dir/piper"
-first_run=0; [[ -d "$config_dir" || -d "$data_dir" ]] || first_run=1
+first_run=0; [[ -e "$history_file" ]] || first_run=1     # not the folders: the installer may make them
+# a ready-made jq that install.sh put beside the program comes first, even before PATH has that
+# folder: install.sh downloads it when the system's jq fails (too old, no regular expressions).
+# user_path: the PATH of the user's shell, for the name in the help and for install.sh
+user_path=$PATH
+[[ -n "$self_dir" && -x "$self_dir/jq" && ! "$(command -v jq)" -ef "$self_dir/jq" ]] && PATH="$self_dir:$PATH"
 # shellcheck disable=SC1090
 [[ -r "$config_file" ]] && source "$config_file"
 
@@ -240,8 +287,8 @@ default_themes=(
 # the name to show in the help: the command itself when it is found in $PATH (installed as "wiki",
 # say), otherwise the path it was started with
 prog=${self##*/}
-[[ "$(command -v "$prog" 2>/dev/null)" -ef "$self" ]] || prog=$self
-case "$prog" in */*|-*) ;; *) [[ -e "$prog" && ! "$(command -v "$prog" 2>/dev/null)" -ef "$prog" ]] && prog="./$prog" ;; esac
+[[ "$(PATH=$user_path command -v "$prog" 2>/dev/null)" -ef "$self" ]] || prog=$self
+case "$prog" in */*|-*) ;; *) [[ -e "$prog" && ! "$(PATH=$user_path command -v "$prog" 2>/dev/null)" -ef "$prog" ]] && prog="./$prog" ;; esac
 usage() {
   local name=$prog
   name=${name//\\/\\\\}; name=${name//&/\\&}; name=${name//|/\\|}
@@ -277,6 +324,8 @@ show_config() {   # the settings in effect (config file / environment, or defaul
     "WIKI_HISTORY|1000|articles kept in the history (0 = none)" \
     "WIKI_THEMES_FILE|$config_dir/themes if present|theme list" \
     "WIKI_ACCENT|110|accent colour (0-255)" \
+    "WIKI_BACKGROUND|auto|terminal background: auto, light or dark" \
+    "WIKI_IMAGE_PROTOCOL|auto|pictures: iterm, kitty, chafa or none" \
     "WIKI_TTS|asked at the first r|voice engine" \
     "WIKI_VOICE|auto, by language|Apple voice" \
     "WIKI_PIPER_VOICE|auto, by language|Piper voice" \
@@ -295,39 +344,174 @@ show_config() {   # the settings in effect (config file / environment, or defaul
 
 dbg() { [[ -n "$debug" ]] && printf '%s\n' "$*" >> "$debug_log"; return 0; }
 
-# --- dependencies: installed on demand, never by hand ---------------------------------------------
-brew_install() {   # $@ = packages; the output goes to the terminal so long installs show progress
-  local -a pkgs=("$@")
-  if command -v brew >/dev/null 2>&1; then
-    echo "installing ${pkgs[*]} with Homebrew (first time only)…" >&2
-    HOMEBREW_NO_AUTO_UPDATE=1 brew install "${pkgs[@]}" >&2 || { echo "error: brew install ${pkgs[*]} failed" >&2; return 1; }
-  elif command -v apt-get >/dev/null 2>&1; then
-    [[ "${pkgs[*]}" == "python@3.12" ]] && pkgs=(python3.12 python3.12-venv)
-    echo "installing ${pkgs[*]} with apt (first time only)…" >&2
-    sudo apt-get install -y "${pkgs[@]}" >&2 || { echo "error: apt-get install ${pkgs[*]} failed" >&2; return 1; }
+# --- dependencies: installed on demand, asked first -----------------------------------------------
+# Packages go by their Homebrew names; pkg_names gives the other managers' ones. Nothing is
+# installed without a terminal to ask on (install_ask, set by main): --once, pipes, cron and
+# --doctor are told the command to run instead. A refusal or a failure is remembered
+# ($cache_dir/install_declined.<name>) and not asked again, unless the user has just asked for
+# that very thing ("force": the voice engine just chosen, --setup-voice). WIKI_INSTALL_ASKED=1:
+# the user agreed already (install.sh --voice=…): the command is shown, not asked (as in tts_ask).
+install_ask=0; apt_updated=0
+pm_find() {   # -> pkg_mgr (empty: none) and pkg_su: sudo, doas, "" (root, brew) or "-" (no way to root)
+  local m
+  pkg_mgr=""; pkg_su=""
+  if [[ "$OSTYPE" == darwin* ]]; then
+    for m in brew /opt/homebrew/bin/brew /usr/local/bin/brew; do command -v "$m" >/dev/null 2>&1 && { pkg_mgr=$m; break; }; done
   else
-    echo "error: ${pkgs[*]} is needed and no package manager was found (Homebrew: https://brew.sh)" >&2
+    for m in apt-get dnf yum zypper pacman apk xbps-install; do command -v "$m" >/dev/null 2>&1 && { pkg_mgr=$m; break; }; done
+    if (( EUID != 0 )); then
+      if command -v sudo >/dev/null 2>&1; then pkg_su=sudo
+      elif command -v doas >/dev/null 2>&1; then pkg_su=doas
+      else pkg_su=-; fi
+      if [[ -z "$pkg_mgr" || "$pkg_su" == - ]]; then     # Linuxbrew (it refuses root), for users without root
+        for m in brew /home/linuxbrew/.linuxbrew/bin/brew "$HOME/.linuxbrew/bin/brew"; do
+          command -v "$m" >/dev/null 2>&1 && { pkg_mgr=$m; pkg_su=""; break; }
+        done
+      fi
+    fi
+  fi
+  [[ -n "$pkg_mgr" ]]
+}
+pm_info() {   # for --doctor: what an install would use
+  if ! pm_find; then echo none
+  elif [[ "$pkg_su" == - ]]; then echo "$pkg_mgr (no sudo or doas: needs root)"
+  elif [[ -n "$pkg_su" ]]; then echo "$pkg_mgr ($pkg_su)"
+  elif [[ "${pkg_mgr##*/}" == brew ]]; then echo "$pkg_mgr"
+  else echo "$pkg_mgr (root)"; fi
+}
+pkg_names() {   # <Homebrew name> -> its name(s) for $pkg_mgr; 1 when it has none
+  case "${pkg_mgr##*/}:$1" in
+    brew:python@3.12)                          echo "$1" ;;
+    apt-get:python@3.12)                       echo python3.12 python3.12-venv ;;
+    dnf:python@3.12|yum:python@3.12)           echo python3.12 ;;
+    zypper:python@3.12)                        echo python312 ;;
+    *:python@3.12)                             return 1 ;;      # pacman, apk, xbps: no Python 3.10-3.12
+    apt-get:python3.*-venv)                    echo "$1" ;;
+    *:python3.*-venv|brew:pulseaudio-utils)    return 1 ;;
+    dnf:perl|yum:perl)                         echo perl-interpreter ;;
+    dnf:ffmpeg|yum:ffmpeg)                     echo ffmpeg-free ;;
+    apk:ffmpeg)                                echo ffplay ;;
+    pacman:pulseaudio-utils)                   echo libpulse ;;
+    dnf:procps|yum:procps|pacman:procps|xbps-install:procps) echo procps-ng ;;
+    *)                                         echo "$1" ;;
+  esac
+}
+pkg_cmd() {   # <Homebrew names…> -> pkg_run (the command; its sudo in pkg_pre) and pkg_text (to show)
+  local n w; local -a names=()
+  pkg_pre=(); pkg_run=(); pkg_text=""
+  pm_find || return 1
+  for n in "$@"; do
+    w=$(pkg_names "$n") || return 1
+    # shellcheck disable=SC2206
+    names+=($w)
+  done
+  case "${pkg_mgr##*/}" in
+    brew)         pkg_run=(env HOMEBREW_NO_AUTO_UPDATE=1 "$pkg_mgr" install); pkg_text="$pkg_mgr install" ;;
+    apt-get)      pkg_run=(env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 install -y); pkg_text="apt-get install -y" ;;
+    dnf|yum)      pkg_run=("$pkg_mgr" install -y); pkg_text="$pkg_mgr install -y" ;;
+    zypper)       pkg_run=(zypper --non-interactive install); pkg_text="zypper install" ;;
+    pacman)       pkg_run=(pacman -S --needed --noconfirm); pkg_text="pacman -S --needed" ;;
+    apk)          pkg_run=(apk add); pkg_text="apk add" ;;
+    xbps-install) pkg_run=(xbps-install -Sy); pkg_text="xbps-install -S" ;;
+  esac
+  pkg_run+=("${names[@]}"); pkg_text="$pkg_text ${names[*]}"
+  if [[ "$pkg_su" == sudo || "$pkg_su" == doas ]]; then
+    pkg_pre=("$pkg_su"); pkg_text="$pkg_su $pkg_text"
+    { : </dev/tty; } 2>/dev/null || pkg_pre+=(-n)       # no terminal to type a password on: fail, not hang
+  fi
+  return 0
+}
+pkg_install() {   # runs what pkg_cmd made; the output goes to the terminal, the input never comes from it
+  if [[ "${pkg_mgr##*/}" == apt-get ]] && (( ! apt_updated )); then      # the package lists may be empty or old
+    apt_updated=1
+    ${pkg_pre[@]+"${pkg_pre[@]}"} apt-get -o DPkg::Lock::Timeout=120 -qq update </dev/null >&2 \
+      || echo "apt-get update failed; installing anyway" >&2
+  fi
+  ${pkg_pre[@]+"${pkg_pre[@]}"} "${pkg_run[@]}" </dev/null >&2
+}
+brew_install() {   # <Homebrew name>… [force]: installed with the package manager of the system, asked first
+  local n a force=0 agreed=0 mark; local -a names=()
+  [[ "${WIKI_INSTALL_ASKED:-}" == 1 ]] && agreed=1
+  for n in "$@"; do if [[ "$n" == force ]]; then force=1; else names+=("$n"); fi; done
+  n=${names[*]}; mark="$cache_dir/install_declined.${n// /+}"
+  if ! pkg_cmd "${names[@]}"; then
+    if [[ -n "$pkg_mgr" ]]; then echo "not installed: $n, and ${pkg_mgr##*/} has no package for it" >&2
+    else echo "not installed: $n, and no package manager was found to install it$([[ "$OSTYPE" == darwin* ]] && echo ' (Homebrew: https://brew.sh)')" >&2; fi
     return 1
   fi
+  a="to install it:  $pkg_text"; [[ "$pkg_su" == - ]] && a="to install it, as root:  $pkg_text"
+  if (( ! install_ask && ! agreed )); then echo "not installed: $n — $a" >&2; return 1; fi
+  if [[ -e "$mark" ]] && (( ! force && ! agreed )); then echo "not installed: $n (declined earlier) — $a" >&2; return 1; fi
+  mkdir -p "$cache_dir"; : > "$mark"            # until it is installed: a refusal or a failure is not asked again
+  if [[ "$pkg_su" == - ]]; then echo "not installed: $n — $a" >&2; return 1; fi
+  if (( agreed )); then
+    echo "installing $n:  $pkg_text" >&2
+  else
+    (( ui_active )) && stty echo </dev/tty 2>/dev/null
+    printf 'not installed: %s — install it now with  %s ? [Y/n] ' "$n" "$pkg_text" > /dev/tty
+    IFS= read -r a </dev/tty || a=n
+    (( ui_active )) && stty -echo </dev/tty 2>/dev/null
+    if [[ "$a" == [nN]* ]]; then echo "not installed; to install it later:  $pkg_text" >&2; return 1; fi
+    echo "installing $n (first time only)…" >&2
+  fi
+  if ! pkg_install; then
+    echo "error: the installation of $n failed; you can run it yourself:  $pkg_text" >&2
+    [[ "${pkg_mgr##*/}" == pacman ]] && echo "(an out-of-date package database is the usual cause: sudo pacman -Syu)" >&2
+    return 1
+  fi
+  rm -f "$mark"
+  [[ "$pkg_mgr" == /* && ":$PATH:" != *":${pkg_mgr%/*}:"* ]] && PATH="$PATH:${pkg_mgr%/*}"    # a brew off PATH: its commands too
+  return 0
 }
-need_cmd() {   # $1 = command, $2 = package if named differently
-  command -v "$1" >/dev/null 2>&1 && return 0
-  brew_install "${2:-$1}" && command -v "$1" >/dev/null 2>&1
+need_cmd() {   # <command> [package, if named differently] [force]: there, or installed now
+  local c=$1 p=${2:-$1} f=${3:-}
+  [[ "$p" == force ]] && { p=$c; f=force; }
+  command -v "$c" >/dev/null 2>&1 && return 0
+  brew_install "$p" ${f:+"$f"} && command -v "$c" >/dev/null 2>&1
+}
+offer_bash() {   # bash 3.2 (macOS) answers Esc after a second: Homebrew's bash is offered, once
+  local a b mark="$cache_dir/install_declined.bash"
+  (( install_ask && BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] < 401 )) && [[ -f "$self" ]] || return 0
+  [[ -z "${WIKI_NO_REEXEC:-}" ]] || return 0                               # this bash was chosen: WIKI_NO_REEXEC
+  [[ -e "$mark" || -e "$self_dir/../.install-receipt" ]] && return 0      # asked already, or by install.sh
+  pkg_cmd bash || return 0
+  [[ "${pkg_mgr##*/}" == brew ]] || return 0
+  printf 'bash %s answers the Esc key only after a second. Install a current bash with  %s ? [y/N] ' "${BASH_VERSION%%(*}" "$pkg_text" > /dev/tty
+  IFS= read -r a </dev/tty
+  mkdir -p "$cache_dir"; : > "$mark"
+  [[ "$a" == [yY]* ]] || return 0
+  echo "installing bash (first time only)…" >&2
+  if pkg_install && b="$("$pkg_mgr" --prefix 2>/dev/null)/bin/bash" && _newer_bash "$b"; then
+    rm -f "$mark"; export WIKI_NO_REEXEC=1; exec "$b" "$self" ${argv[@]+"${argv[@]}"}
+  fi
+  echo "could not get a newer bash: going on with bash ${BASH_VERSION%%(*}" >&2
 }
 
 # --- styles ---------------------------------------------------------------------------------------
-setup_styles() {
+setup_styles() {   # the styles; term_bg (light or dark) and term_bg_src (where that came from)
   local nc bg
   bold=$'\e[1m'; dim=$'\e[2m'; italic=$'\e[3m'; reset=$'\e[0m'
   accent=""; title_c=""; warn=""; soft=$dim; faint=$dim; line_on=$dim; line_off=$dim
   hl=$'\e[1m\e[4m'; [[ "$read_hl" == bold ]] && hl=$bold       # the sentence being read aloud
+  term_bg=dark; term_bg_src=default
+  case "${WIKI_BACKGROUND:-auto}" in
+    light|dark) term_bg=$WIKI_BACKGROUND; term_bg_src=WIKI_BACKGROUND ;;
+    *) if [[ -n "${COLORFGBG:-}" ]]; then
+         bg=${COLORFGBG##*;}; [[ "$bg" == 7 || "$bg" == 15 ]] && term_bg=light; term_bg_src=COLORFGBG
+       elif [[ -z "${NO_COLOR:-}" ]] && query_bg; then term_bg=$osc_bg; term_bg_src="OSC 11"; fi ;;
+  esac
+  dbg "background $term_bg ($term_bg_src)"
+  if [[ ! -t 1 && "${WIKI_COLOR:-0}" == 0 ]]; then   # into a file or a pipe: plain text (WIKI_COLOR=1 keeps the styles, for less -R)
+    bold=""; dim=""; italic=""; reset=""; soft=""; faint=""; line_on=""; line_off=""; hl=""
+    return 0
+  fi
   [[ -n "${NO_COLOR:-}" ]] && return 0
   nc=$(tput colors 2>/dev/null)
   is_num "$nc" || nc=8
-  case "${TERM:-}${COLORTERM:-}" in *256color*|*truecolor*|*24bit*) (( nc < 256 )) && nc=256 ;; esac
-  bg=${COLORFGBG:-}; bg=${bg##*;}
+  # tput knows no colours for a terminal missing from this machine's terminfo (ssh from kitty…)
+  case "${TERM:-}${COLORTERM:-}" in *256color*|*truecolor*|*24bit*|*-kitty*|*ghostty*|alacritty*|foot*|wezterm*) (( nc < 256 )) && nc=256 ;; esac
   if (( nc >= 256 )); then
-    if [[ "$bg" == 7 || "$bg" == 15 ]]; then     # light background
+    if [[ "$term_bg" == light ]]; then
       accent=$'\e[38;5;'"${WIKI_ACCENT:-25}m"; warn=$'\e[38;5;166m'
       soft=$'\e[38;5;244m'; faint=$'\e[38;5;250m'; line_on=$'\e[38;5;246m'; line_off=$'\e[38;5;253m'
       case "$read_hl" in bold) hl=$bold ;; underline) hl=$'\e[4m' ;; *) hl=$'\e[48;5;229m\e[38;5;16m' ;; esac
@@ -340,6 +524,35 @@ setup_styles() {
     accent=$'\e[36m'; warn=$'\e[33m'
     [[ "$read_hl" == band ]] && hl=$'\e[7m'
   fi
+}
+# light or dark: the terminal's answer to OSC 11 -> osc_bg. Asked once, in an interactive run only.
+# The answer to DA1 (which every terminal gives, after any OSC 11 answer) ends the wait, so the
+# whole reply is read here and none of it is left to come back as key presses.
+query_bg() {
+  local st resp="" c n=0 t v r g b intr=0 old
+  if [[ -z "${osc_bg:-}" ]]; then
+    osc_bg=none
+    [[ -t 0 && -t 1 ]] && (( ! ${once:-0} )) || return 1
+    case "${TERM:-dumb}" in dumb|linux*) return 1 ;; esac     # the console would print the question
+    { st=$(stty -g </dev/tty) && stty -echo -icanon </dev/tty; } 2>/dev/null || return 1
+    old=$(trap -p INT); trap 'intr=1' INT                       # Ctrl-C: the terminal is put back first
+    printf '\033]11;?\033\\\033[c' > /dev/tty
+    t=1                                                         # a second for the first byte (ssh)
+    while (( n++ < 200 && ! intr )) && IFS= read -r "${read_one[@]}" -t "$t" c < /dev/tty; do
+      resp+=$c; t=$ask_t
+      [[ "$resp" == *$'\e['\?*c ]] && break
+    done
+    stty "$st" </dev/tty 2>/dev/null; eval "${old:-trap - INT}"
+    (( intr )) && exit 130
+    [[ -n "$debug" ]] && dbg "background: $(printf '%q' "$resp")"
+    [[ "$resp" == *rgb*/*/* ]] || return 1                      # rgb:RRRR/GGGG/BBBB, 1 to 4 hex digits each
+    v=${resp#*rgb}; v=${v#a}; v=${v#:}
+    r=${v%%/*}; v=${v#*/}; g=${v%%/*}; v=${v#*/}; b=${v%%[!0-9a-fA-F]*}
+    [[ -n "$r" && -n "$g" && -n "$b" && "$r$g$b" != *[!0-9a-fA-F]* ]] || return 1
+    r=$r$r; g=$g$g; b=$b$b                                      # the first two digits ("f" counts as "ff")
+    if (( 16#${r:0:2} * 299 + 16#${g:0:2} * 587 + 16#${b:0:2} * 114 > 127500 )); then osc_bg=light; else osc_bg=dark; fi
+  fi
+  [[ "$osc_bg" != none ]]
 }
 hr=""; for (( _i = 0; _i < 40; _i++ )); do hr+="──────────"; done
 printf -v spaces '%400s' ''
@@ -360,10 +573,19 @@ kbd() { printf '%s%s%s%s %s%s' "$accent$bold" "$1" "$reset" "$dim" "$2" "$reset"
 # just as the time runs out: the byte counts (dropping it loses a key press now and then). With
 # -N (bash 4.1+) Enter comes back as a byte too, instead of looking like "nothing read".
 if (( modern )); then read_one=(-rsN1); else read_one=(-rsn1); fi
+# read -n reads bytes in bash 3.2, even in a UTF-8 locale: read_key puts the character together
+read_bytes=0; _c=""; (( modern )) || { IFS= read -rn1 _c 2>/dev/null <<< "é"; [[ "$_c" == "é" ]] || read_bytes=1; }
 esc_next() {   # the next byte of an escape sequence -> $c; 1 when none comes
   c=""
   IFS= read "${read_one[@]}" -t "$esc_t" c
   [[ -n "$c" ]]
+}
+utf8_rest() {   # the rest of a multibyte character whose first byte is in $k -> appended to $k
+  local b n=0 c
+  printf -v b '%d' "'$k"; (( b < 0 )) && b=$(( b + 256 ))     # bash 3.2 gives signed bytes
+  if (( b >= 240 )); then n=3; elif (( b >= 224 )); then n=2; elif (( b >= 192 )); then n=1; fi
+  while (( n-- > 0 )); do c=""; IFS= read -rsn1 -t 1 c; [[ -n "$c" ]] || break; k+=$c; done
+  return 0
 }
 read_key() {
   local k="" c="" seq="" i rc
@@ -383,6 +605,14 @@ read_key() {
     $'\t')         key=TAB ;;
     $'\e')
       if ! esc_next; then key=ESC; return 0; fi
+      if [[ "$c" == ']' || "$c" == P || "$c" == _ ]]; then      # a terminal's answer that came late (OSC, DCS, APC): skipped whole
+        for (( i = 0; i < 4096; i++ )); do
+          esc_next || break
+          [[ "$c" == $'\a' ]] && break
+          if [[ "$c" == $'\e' ]]; then esc_next; break; fi
+        done
+        key=IGNORE; return 0
+      fi
       if [[ "$c" != '[' && "$c" != O ]]; then key=IGNORE; return 0; fi
       for (( i = 0; i < 32; i++ )); do          # to the final byte, so that no tail is left to be read as keys
         esc_next || break
@@ -394,7 +624,7 @@ read_key() {
         5~) key=PGUP ;; 6~) key=PGDN ;; H|1~|7~) key=HOME ;; F|4~|8~) key=END ;;
         *) key=IGNORE ;;
       esac ;;
-    *)             key=$k ;;
+    *)             (( read_bytes )) && utf8_rest; key=$k ;;
   esac
   [[ -n "$debug" ]] && dbg "key: '$key' ${seq:+(sequence $seq)}"
   return 0
@@ -428,8 +658,9 @@ choose_list() {
   local filter="" lf cur=$choose_start top=0 n i j t d w budget title_w desc_w pad row hint
   local -a vals=() descs=() lows=() shown=()
   choose_start=0; chosen=""; choose_index=0; choose_verb=open
-  # \037 between fields: unlike tabs it survives empty fields, unlike \001 old bash leaves it alone
-  while IFS=$'\037' read -r t d lf; do vals+=("$t"); descs+=("$d"); lows+=("$lf"); done < <(
+  # \037 between fields: unlike tabs it survives empty fields, unlike \001 old bash leaves it alone.
+  # The filter is lowercased the same way: mawk and busybox fold ASCII only, bash 4 folds them all
+  while IFS=$'\037' read -r t d lf; do vals+=("$t"); descs+=("$d"); (( modern )) && lf=${lf,,}; lows+=("$lf"); done < <(
     awk -F'\t' '{ d = (NF > 1 ? $2 : ""); print $1 "\037" d "\037" tolower($1 " " d) }' "$file")
   (( ${#vals[@]} > 0 )) || return 1
   # draw on, and read from, the terminal itself (this may run with its output captured)
@@ -438,7 +669,8 @@ choose_list() {
   screen_dirty=1
   printf '\033[?25l\033[H\033[2J'
   while :; do
-    shown=(); lf=$(printf '%s' "$filter" | tr '[:upper:]' '[:lower:]')
+    shown=()
+    if (( modern )); then lf=${filter,,}; else lf=$(printf '%s\n' "$filter" | awk '{ print tolower($0) }' 2>/dev/null); fi
     for (( i = 0; i < ${#vals[@]}; i++ )); do
       [[ -z "$lf" || "${lows[$i]}" == *"$lf"* ]] && shown+=("$i")
     done
@@ -520,14 +752,18 @@ pick_theme() {   # -> $chosen; any theme can be typed: with no match, Enter uses
 
 # --- Wikipedia API --------------------------------------------------------------------------------
 set_api() { api="${WIKI_API_URL:-https://${lang}.wikipedia.org/w/api.php}"; }
-set_ua() {   # Wikimedia's User-Agent policy: "<name>/<version> (<contact>) <library>"
-  if [[ -n "$contact" ]]; then ua="wikirandom.sh/$version ($contact) curl"
-  else ua="wikirandom.sh/$version (personal terminal reader; no contact configured) curl"; fi
+set_ua() {   # Wikimedia's User-Agent policy: "<name>/<version> (<contact>) <library>/<version>"
+  [[ -n "${curl_v+x}" ]] || curl_v=$(curl --version 2>/dev/null | awk 'NR == 1 { print $2 }')
+  if [[ -n "$contact" ]]; then ua="wikirandom/$version ($contact) curl${curl_v:+/$curl_v}"
+  else ua="wikirandom/$version (personal terminal reader; no contact configured) curl${curl_v:+/$curl_v}"; fi
 }
 
 kill_tree() {   # a process and everything it started
-  local p=$1 c
-  for c in $(pgrep -P "$p" 2>/dev/null); do kill_tree "$c"; done
+  local p=$1 c kids
+  if command -v pgrep >/dev/null 2>&1; then kids=$(pgrep -P "$p" 2>/dev/null)
+  elif [[ -e "/proc/$$/task/$$/children" ]]; then kids=$(cat "/proc/$p/task/"*/children 2>/dev/null)    # Linux without procps
+  else kids=$(grep -l "^PPid:[[:space:]]*$p\$" /proc/[0-9]*/status 2>/dev/null | cut -d/ -f3); fi
+  for c in $kids; do kill_tree "$c"; done
   kill "$p" 2>/dev/null
   return 0
 }
@@ -684,7 +920,8 @@ list_extra_images() {
 # \003 … \004 so that reading aloud can leave the long ones out.
 clean_extract() {
   if ! command -v perl >/dev/null 2>&1; then cat; return; fi
-  perl -0777 -pe '
+  # -C0: bytes in, bytes out (the symbols below are UTF-8 bytes), whatever PERL_UNICODE says
+  perl -C0 -0777 -pe '
     BEGIN {
       %S = (alpha=>"α", beta=>"β", gamma=>"γ", delta=>"δ", epsilon=>"ε", varepsilon=>"ε", zeta=>"ζ", eta=>"η",
             theta=>"θ", vartheta=>"θ", iota=>"ι", kappa=>"κ", lambda=>"λ", mu=>"μ", nu=>"ν", xi=>"ξ", pi=>"π",
@@ -727,6 +964,16 @@ clean_extract() {
       length($f) ? (($p eq ":" || length($f) > 48) ? "$p\n\n    \x03$f\x04\n\n" : "$p \x03$f\x04 ") : "$p ";
     }ge;
     s{[ \t]*\([ \t]*[,;]?[ \t]*\)}{}g;
+    # what else the pronunciations and the like taken out leave, outside the formulas: "( , from …"
+    # or "(… ; )", and runs of spaces in the middle of a line
+    my @part = split /(\x03[^\x04]*\x04)/, $_, -1;
+    for (@part) {
+      next if /^\x03/;
+      s{\([ \t]*[,;]?[ \t]*(?=[^ \t\n)])}{(}g;
+      s{(?<=[^ \t\n(])[ \t]*[,;]?[ \t]+\)}{)}g;
+      s{(?<=[^ \t\n])[ \t]{2,}(?=[^ \t\n])}{ }g;
+    }
+    $_ = join "", @part;
     s{[ \t]+\n}{\n}g;
     s{\n{3,}}{\n\n}g;
   '
@@ -750,13 +997,14 @@ prepare_article() {
       *)       fetch_random || return 1 ;;
     esac
     # one value per line; the foreground reads them back in the same order (load_article)
-    jq -r '.query.pages[0]
+    jq -r 'def r3: if . < 0 then -. else . end | . * 1000 + 0.5 | floor / 1000;   # fabs and round need jq 1.6
+      .query.pages[0]
       | [ (.title // ""), (.fullurl // ""), (.description // ""),
           (.thumbnail.source // ""), (.thumbnail.width // 0), (.thumbnail.height // 0), (.pageimage // ""),
           ((.revisions[0].timestamp // "") | .[:10]),
           ([.pageviews // {} | .[] | select(. != null)] | add // 0),
           (if (.coordinates[0]? // null) != null then (.coordinates[0]
-             | "\(.lat | fabs | . * 1000 | round / 1000)°\(if .lat >= 0 then "N" else "S" end) \(.lon | fabs | . * 1000 | round / 1000)°\(if .lon >= 0 then "E" else "W" end)") else "" end),
+             | "\(.lat | r3)°\(if .lat >= 0 then "N" else "S" end) \(.lon | r3)°\(if .lon >= 0 then "E" else "W" end)") else "" end),
           ([.categories // [] | .[].title | sub("^[^:]+:"; "")] | join(", ")),
           (if ((.pageprops // {}) | has("disambiguation")) then 1 else 0 end) ]
       | map(tostring | gsub("[\\n\\r\\t]"; " ")) | .[]' "$d/resp.json" > "$d/meta" || { echo "unexpected answer from Wikipedia" >&2; return 1; }
@@ -883,15 +1131,29 @@ render_text() {
   local plain=0 ms=$sections mc=$section_chars
   [[ "${1:-}" == plain ]] && plain=1
   (( full_view )) && { ms=9999; mc=100000000; }
-  awk -v max_sections="$ms" -v max_chars="$mc" -v plain="$plain" -v tw="${text_w:-80}" '
+  LC_ALL=C awk -v max_sections="$ms" -v max_chars="$mc" -v plain="$plain" -v tw="${text_w:-80}" '
     BEGIN {
       skip = "^(see also|references|notes|citations|sources|further reading|external links|bibliography|gallery|footnotes|works cited|notes and references|references and notes|explanatory notes|general references|voir aussi|références|notes et références|liens externes|bibliographie|articles connexes|annexes|einzelnachweise|weblinks|literatur|siehe auch|véase también|referencias|enlaces externos|bibliografía|voci correlate|collegamenti esterni|altri progetti|note|bibliografia|zie ook|externe links|referenties|ver também|referências|ligações externas)$"
+      bytes = (length("\303\251") == 2)            # awk counts bytes in the C locale (the 2023 one-true-awk may not)
+    }
+    # mawk, BSD and busybox awk count bytes, gawk characters: here characters are counted by their
+    # UTF-8 lead bytes, so that every awk measures and cuts the same
+    function ulen(s,   t) { if (!bytes) return length(s); t = s; return length(s) - gsub(/[\200-\277]/, "", t) }
+    function ucut(s, n,   i, b, w) {               # what fits in n columns: CJK, Hangul, fullwidth count twice
+      if (!bytes) return substr(s, 1, n)
+      for (i = 1; i <= length(s); i++) {
+        b = substr(s, i, 1)
+        if (b ~ /[\200-\277]/) continue
+        w += ((b ~ /[\343-\355\360-\364]/ || (b == "\357" && substr(s, i + 1, 1) ~ /[\244-\253\274\275]/)) ? 2 : 1)
+        if (w > n) return substr(s, 1, i - 1)
+      }
+      return s
     }
     function slot() { if (open_slot) { print "\036SLOT"; open_slot = 0 } }
     function heading(text, level) {
       if (printed) print ""
       if (plain) printf "%s.\n", text
-      else printf "\035%d%s\n", level, substr(text, 1, tw - 4)
+      else printf "\035%d%s\n", level, ucut(text, tw - 4)
       printed = 1; after_heading = 1
     }
     # a heading is printed with the first thing its section has to show: sections whose content
@@ -933,7 +1195,7 @@ render_text() {
       } else if (k == "R") {
         if (tcut) next
         if (insec && chars >= max_chars && trows >= 3) { tcut = 1; next }
-        print; trows++; chars += length($0)
+        print; trows++; chars += ulen($0)
       } else if (k == "E") {
         if (tcut) { print "\034C"; cut = 1 }
         print; printed = 1; after_heading = 0; open_slot = 1
@@ -945,7 +1207,7 @@ render_text() {
       if ($0 ~ /^[ \t]*$/) next
       if (insec && chars >= max_chars) { if (!cut && !plain) print "…"; cut = 1; next }
       content()
-      print; printed = 1; after_heading = 0; open_slot = 1; chars += length($0)
+      print; printed = 1; after_heading = 0; open_slot = 1; chars += ulen($0)
     }
     END { slot() }'
 }
@@ -1046,7 +1308,8 @@ wrap_map() {
       $summin += $_ for @min; $sumnat += $_ for @nat;
       if ($cap =~ /\S/) { tline("C", "", $_) for wrapc($cap, $W) }
       if ($summin > $avail) {                      # too many columns for the width: say so, no more
-        tline("C", $cap =~ /\S/ ? "k" : "", "(a table of $nc columns, too wide to show here \x{2014} l opens the article in the browser)");
+        my $k = $cap =~ /\S/ ? "k" : "";
+        for (wrapc("(a table of $nc columns, too wide to show here \x{2014} l opens the article in the browser)", $W)) { tline("C", $k, $_); $k = "k" }
         return;
       }
       # Widths: a column that needs no more than an even share gets what it needs; the others
@@ -1214,6 +1477,9 @@ html_media() {
     #             lead picture
     #   tab.N     table N as lines for the extract: FS T caption / FS H cells / FS R cells / FS E,
     #             cells separated by US, line breaks inside a cell as VT, a picture as SO number SI
+    #   sup.tsv   the superscripts and subscripts the plain text writes as plain digits ("km3"):
+    #             U|L TAB text before TAB as written TAB the character after ("" at the end of a
+    #             paragraph) TAB how often the article has that text TAB as it should be ("km³")
     my ($lead, $dir, $maxpic, $title) = @ARGV;
     local $/; my $html = <STDIN>; $html = "" unless defined $html;
     my $MAXIMG = 60;                              # pictures noted in table cells; the first 16 shown are kept
@@ -1228,6 +1494,19 @@ html_media() {
       return $s;
     }
     sub norm { my $s = lc dec(shift); $s =~ s/[^\p{L}\p{N}]+//g; return $s }
+    # supmap U|L <text>: the text in Unicode superscript (U) or subscript (L) characters, or undef when
+    # one of its characters has none. They exist for digits, + − = ( ), and in superscript n, i (- as ⁻)
+    our %SUPC = ("0" => "\x{2070}", "1" => "\x{b9}", "2" => "\x{b2}", "3" => "\x{b3}", "+" => "\x{207a}", "\x{2212}" => "\x{207b}",
+                 "-" => "\x{207b}", "=" => "\x{207c}", "(" => "\x{207d}", ")" => "\x{207e}", "n" => "\x{207f}", "i" => "\x{2071}");
+    our %SUBC = ("+" => "\x{208a}", "\x{2212}" => "\x{208b}", "=" => "\x{208c}", "(" => "\x{208d}", ")" => "\x{208e}");
+    $SUPC{$_} = chr(0x2070 + $_) for 4 .. 9;
+    $SUBC{$_} = chr(0x2080 + $_) for 0 .. 9;
+    sub supmap {
+      my ($k, $s) = @_; my $m = $k eq "U" ? \%SUPC : \%SUBC; my $o = "";
+      return undef if $s eq "";
+      for my $ch (split //, $s) { return undef unless exists $m->{$ch}; $o .= $m->{$ch} }
+      return $o;
+    }
     $html =~ s/<!--.*?-->//gs;
     sub fname {                                   # the file a picture URL shows
       my $u = shift; $u =~ s/[?#].*$//;
@@ -1245,6 +1524,9 @@ html_media() {
     my ($fig, $figcap, $figli, $seq) = (undef, 0, 0, 0);
     my (%seen, @divs, @pics, %have, @ins);
     my ($inbox, $leadcap, $capname, $capdepth, @info) = (0, "", "", 0);     # the fact box (infobox)
+    # $flat: all the text shown, a line per block, each <sup>/<sub> between \x01 and \x02;
+    # @sx: for each of them, U or L and whether it may become super/subscript characters
+    my ($flat, $sdepth, $supat, @sx) = ("", 0, undef);
     my $endfig = sub {                              # a picture with its caption is complete
       my $f = $fig; $fig = undef; $figcap = 0;
       return unless $f && defined $f->{src} && @pics < $maxpic;
@@ -1268,6 +1550,7 @@ html_media() {
         next if $skip;
         $htext .= $tk if $inhead; $ptext .= $tk if $inp; $fig->{cap} .= $tk if $fig && $figcap;
         $leadcap .= $tk if $capdepth > 0;
+        (my $x = $tk) =~ tr/\t\r\n/   /; $flat .= $x;
         $add->($tk); next;
       }
       my ($close, $name, $a) = ($1, lc $2, $3);
@@ -1280,6 +1563,25 @@ html_media() {
           || attr($a, "class") =~ /(?:^|\s)(?:reference|mw-editsection|noprint|sortkey|mw-cite-backlink|navbar|mw-empty-elt)(?:\s|$)/)) {
         $skip = 1; $skipname = $name; $skipdepth = 1; next;
       }
+      if ($name eq "sup" || $name eq "sub") {                   # footnote marks were skipped just above
+        if (!$close && !$void) {
+          if ($sdepth++ == 0) {
+            $flat .= "\x01"; push @sx, [$name eq "sup" ? "U" : "L", 1];
+            $supat = $incap && $tab ? [\$tab->{cap}, length $tab->{cap}] : $cell ? [\$cell->{t}, length $cell->{t}] : undef;
+          } else { $sx[-1][1] = 0 }
+        } elsif ($close && $sdepth > 0 && --$sdepth == 0) {
+          $flat .= "\x02";
+          if ($sx[-1][1] && $supat) {                          # in a table or the fact box: at once
+            my $r = $supat->[0]; my $m = supmap($sx[-1][0], dec(substr($$r, $supat->[1])));
+            substr($$r, $supat->[1]) = $m if defined $m;
+          }
+          $supat = undef;
+        }
+      } elsif ($sdepth > 0 && $name eq "a" && attr($a, "href") =~ /^#/) { $sx[-1][1] = 0 }   # [1], [a]: a note
+      if ($name =~ /^(?:p|div|li|dd|dt|ul|ol|dl|table|tr|td|th|caption|h[1-6]|hr|pre|figure|figcaption|blockquote|center)$/) {
+        if ($sdepth > 0) { $sx[-1][1] = 0; $flat .= "\x02"; $sdepth = 0; $supat = undef }
+        $flat .= "\n";
+      } elsif ($name eq "br" && $sdepth > 0) { $sx[-1][1] = 0 }   # (no line break in the plain text: "SO<sup></sup><br><sub>2</sub>" is "SO2" there)
       if ($capdepth > 0) { if ($name eq $capname && !$void) { $capdepth += $close ? -1 : 1 } }
       elsif (!$close && !$void && $leadcap eq "" && ($inbox > 0 || ($tab && $tab->{ibox}))
              && attr($a, "class") =~ /(?:^|\s)(?:legend|infobox-caption)(?:\s|$)/) { $capname = $name; $capdepth = 1 }
@@ -1342,6 +1644,9 @@ html_media() {
           $depth--;
         }
         next;
+      }
+      if ($name eq "br") {                       # a line break in a caption: a space
+        $leadcap .= " " if $capdepth > 0; $fig->{cap} .= " " if $fig && $figcap;
       }
       next unless $depth >= 1 && $tab;
       if ($depth == 1) {
@@ -1455,6 +1760,55 @@ html_media() {
       print $F join("\t", @$_), "\n" for @keep;
       close $F;
     }
+    # The plain text writes 10<sup>21</sup> as "1021" and km<sup>3</sup> as "km3". For each one that
+    # has super/subscript characters, the shortest context (the word before it, or up to two more,
+    # and the character after it) that, everywhere in the text of the page, has that same
+    # superscript (subscript) at that place: merge_media changes the plain text where it is found.
+    if (open(my $F, ">", "$dir/sup.tsv")) {
+      my $f = dec($flat);
+      $f =~ s/[\x{a0}\x{202f}\x{2009}]/ /g; $f =~ s/ {2,}/ /g; $f =~ s/ *\n[ \n]*/\n/g;
+      utf8::encode($f);                              # bytes: offsets and searches without counting characters
+      my ($plain, $st, $i, @sp, %at, %ok) = ("", undef, 0);
+      for my $p (split /([\x01\x02])/, $f) {
+        if ($p eq "\x01") { $st = length $plain }
+        elsif ($p eq "\x02") { my $x = $sx[$i++]; push @sp, [$st, length($plain), @$x] if defined $st && $x; $st = undef }
+        else { $plain .= $p }
+      }
+      $plain .= "\n";
+      for (@sp) {                                    # the ones that can be written with those characters
+        my ($s0, $s1, $k, $v) = @$_;
+        next unless $v;
+        my $c = substr($plain, $s0, $s1 - $s0); utf8::decode($c);
+        my $m = supmap($k, $c);
+        $at{$s0} = [$s1, $k, $m] if defined $m;
+      }
+      my @ctx = map { qr/^( *\S+(?: +\S+){$_})/ } 0 .. 2;     # (on the text before it, reversed)
+      for my $s0 (sort { $a <=> $b } keys %at) {
+        my ($s1, $k, $m) = @{$at{$s0}};
+        my $c = substr($plain, $s0, $s1 - $s0);
+        my ($after) = substr($plain, $s1, 4) =~ /^([\x00-\x7f]|[\xc0-\xff][\x80-\xbf]*)/;
+        next unless defined $after;
+        my $ls = $s0 > 0 ? rindex($plain, "\n", $s0 - 1) + 1 : 0;
+        if ($s0 - $ls > 120) { $ls = $s0 - 120; $ls++ while substr($plain, $ls, 1) =~ /[\x80-\xbf]/ }
+        my $before = reverse substr($plain, $ls, $s0 - $ls);
+        for my $w (0 .. 2) {
+          last unless $before =~ $ctx[$w];
+          my ($bf, $n, $good) = (scalar reverse($1), 0, 1);
+          my $key = join("\t", $k, $bf, $c, $after eq "\n" ? "" : $after);
+          unless (exists $ok{$key}) {
+            my $K = $bf . $c . $after;
+            for (my $p = index($plain, $K); $p >= 0; $p = index($plain, $K, $p + 1)) {
+              my $q = $at{$p + length $bf};
+              if ($q && $q->[0] == $p + length($bf) + length($c) && $q->[1] eq $k) { $n++ } else { $good = 0; last }
+            }
+            $ok{$key} = $good && $n ? 1 : 0;
+            if ($ok{$key}) { my $o = $key; utf8::decode($o); print $F "$o\t$n\t$m\n" }
+          }
+          last if $ok{$key};
+        }
+      }
+      close $F;
+    }
     if (open(my $F, ">", "$dir/pic.tsv")) { print $F join("\t", @$_), "\n" for @pics; close $F }
     if (open(my $F, ">", "$dir/ins.tsv")) { print $F join("\t", @$_[0 .. 3]), "\n" for sort { $a->[4] <=> $b->[4] } @ins; close $F }' "$@"
 }
@@ -1478,17 +1832,47 @@ merge_media() {
         elsif (open(my $T, "<", "$dir/tab.$it->[1]")) { print while <$T>; close $T }
       }
     };
-    my $rest = sub { $emit->($_) for sort { $a <=> $b } keys %{ $at{$key} || {} } };
+    my $rest = sub { $emit->($_) for sort { $::a <=> $::b } keys %{ $at{$key} || {} } };   # $b is a lexical here
     open(my $E, "<", $ext) or exit 1;
+    my @orig = <$E>; close $E; chomp @orig;
+    my @out = @orig;
+    # superscripts and subscripts (sup.tsv, from html_media): changed where their context is found
+    # (outside the formulas), and only when the plain text has that context no more often than
+    # the page, where it always has that superscript (subscript)
+    if (open(my $S, "<", "$dir/sup.tsv")) {
+      my $txt = join("", map { "$_\n" } @orig);
+      utf8::encode($txt);                            # bytes: offsets and searches without counting characters
+      (my $mask = $txt) =~ s/(\x03[^\x04\n]*\x04)/"\xff" x length($1)/ge;     # nothing is found in a formula
+      my (%rep, %bad);
+      while (<$S>) {
+        chomp; my ($kind, $bf, $c, $after, $n, $m) = split /\t/, $_, -1;
+        next unless defined $m && $m ne "" && $c ne "" && $n =~ /^\d+$/;
+        utf8::encode($_) for $bf, $c, $after, $m;
+        my $K = $bf . $c . ($after eq "" ? "\n" : $after);
+        my @hits;
+        for (my $p = index($mask, $K); $p >= 0; $p = index($mask, $K, $p + 1)) { push @hits, $p + length $bf }
+        next if !@hits || @hits > $n;
+        for (@hits) { $bad{$_} = 1 if $rep{$_} && $rep{$_}[0] ne $m; $rep{$_} = [$m, length $c] }
+      }
+      close $S;
+      my @pos = sort { $::a <=> $::b } grep { !$bad{$_} } keys %rep;      # ($::a, $::b: $b is a variable of this script)
+      for my $j (1 .. $#pos) {                       # changes that overlap are both left out
+        $bad{$pos[$j - 1]} = $bad{$pos[$j]} = 1 if $pos[$j - 1] + $rep{$pos[$j - 1]}[1] > $pos[$j];
+      }
+      my ($new, $at) = ("", 0);
+      for my $p (grep { !$bad{$_} } @pos) { $new .= substr($txt, $at, $p - $at) . $rep{$p}[0]; $at = $p + $rep{$p}[1] }
+      $new .= substr($txt, $at);
+      if (utf8::decode($new)) { my @new = split /\n/, $new, -1; pop @new; @out = @new if @new == @orig }
+    }
     $emit->(0);
-    while (defined(my $l = <$E>)) {
-      chomp $l;
+    for my $i (0 .. $#orig) {
+      my $l = $orig[$i];
       if ($l =~ /^==+\s*(.*?)\s*==+$/) {
         $rest->();
         my $k = norm($1); $key = $k . "#" . ++$seen{$k}; $b = 0;
-        print "$l\n"; $emit->(0); next;
+        print "$out[$i]\n"; $emit->(0); next;
       }
-      print "$l\n";
+      print "$out[$i]\n";
       if ($l =~ /\S/) { $b++; $emit->($b) }
     }
     $rest->();' "$@"
@@ -1514,28 +1898,71 @@ fetch_media() {   # <title> <directory> <lead picture name> <most pictures>: 0 w
 }
 
 # --- pictures -------------------------------------------------------------------------------------
+# img_proto: iterm (iTerm2, WezTerm: the terminal draws the file), kitty (kitty, Ghostty: kitty
+# graphics made by chafa), chafa (pictures in characters) or none. Nothing is installed here:
+# img_hint says what would bring the pictures (empty when there is nothing to say).
 detect_images() {
-  img_proto="${WIKI_IMAGE_PROTOCOL:-auto}"
-  if [[ "$img_proto" == auto ]]; then
-    if [[ "${TERM_PROGRAM:-}" == iTerm.app || "${LC_TERMINAL:-}" == iTerm2 || -n "${ITERM_SESSION_ID:-}" || "${TERM_PROGRAM:-}" == WezTerm ]]; then
-      img_proto=iterm
-    elif command -v chafa >/dev/null 2>&1 || { (( max_images > 0 )) && need_cmd chafa chafa 2>/dev/null; }; then
-      img_proto=chafa
+  local h pm w
+  img_proto="${WIKI_IMAGE_PROTOCOL:-auto}"; img_hint=""; chafa_opts=()
+  case "$img_proto" in
+    iterm|kitty|chafa|none) ;;
+    *) if [[ ! -t 1 ]]; then          # a file or a pipe: no picture blobs; pictures in characters for less -R (WIKI_COLOR=1)
+         img_proto=none; [[ "${WIKI_COLOR:-0}" != 0 ]] && img_proto=chafa
+       # LC_TERMINAL and ITERM_SESSION_ID are inherited by terminals started from iTerm2: they count
+       # only where no other terminal claimed TERM_PROGRAM (ssh, tmux)
+       elif [[ "${TERM_PROGRAM:-}" == iTerm.app || "${TERM_PROGRAM:-}" == WezTerm ]] ||
+            { [[ -z "${TERM_PROGRAM:-}" || "${TERM_PROGRAM:-}" == tmux ]] && [[ "${LC_TERMINAL:-}" == iTerm2 || -n "${ITERM_SESSION_ID:-}" ]]; }; then
+         img_proto=iterm
+         if [[ -n "${STY:-}" ]]; then img_proto=chafa         # GNU screen swallows them
+         elif [[ -n "${TMUX:-}" ]]; then                      # tmux 3.3+ lets them through only with allow-passthrough
+           case "$(tmux show -gv allow-passthrough 2>/dev/null)" in
+             on|all|'') ;;                                    # (older tmux has no such option and lets them through)
+             *) img_proto=chafa; img_hint="real pictures inside tmux:  set -g allow-passthrough on  (~/.tmux.conf)" ;;
+           esac
+         fi
+       elif [[ -z "${TMUX:-}${STY:-}" && ( "${TERM:-}" == xterm-kitty || "${TERM:-}" == xterm-ghostty || "${TERM_PROGRAM:-}" == ghostty ) ]]; then
+         img_proto=kitty
+       else
+         img_proto=chafa
+       fi ;;
+  esac
+  if [[ "$img_proto" == chafa || "$img_proto" == kitty ]]; then
+    if command -v chafa >/dev/null 2>&1; then
+      # one fixed format: chafa's own choice (sixel, kitty, iTerm…, by version and terminal) does
+      # not suit draw_img. Only the options this chafa knows: an unknown one gives no picture at all.
+      h=$(chafa --help 2>&1)
+      [[ "$h" == *--probe* ]] && chafa_opts+=(--probe=off)       # no questions to the terminal: the answers came back as keys
+      [[ "$h" == *--animate* ]] && chafa_opts+=(--animate=off)   # the first frame of an animated GIF, not all of them
+      [[ "$h" == *--polite* ]] && chafa_opts+=(--polite=on)      # leaves the cursor alone
+      if [[ "$img_proto" == kitty && "$h" == *kitty* ]]; then chafa_opts+=(--format=kitty --stretch)   # exactly w x h cells
+      else img_proto=chafa; [[ "$h" == *--format* ]] && chafa_opts+=(--format=symbols); fi
     else
       img_proto=none
+      if (( max_images > 0 )) && [[ -z "$img_hint" ]]; then        # what brew_install would run (not run here)
+        if pkg_cmd chafa; then
+          pm=$pkg_text; w=""; [[ "$pkg_su" == - ]] && w="as root"
+          case "${pkg_mgr##*/}" in dnf|yum) grep -qE '^ID="?fedora' /etc/os-release 2>/dev/null || w+="${w:+, }from EPEL" ;; esac
+          [[ -n "$w" ]] && pm+="  ($w)"
+        elif [[ "$OSTYPE" == darwin* ]]; then
+          pm="brew install chafa  (Homebrew: https://brew.sh)"
+          command -v port >/dev/null 2>&1 && pm="sudo port install chafa"
+        fi
+        img_hint="pictures need chafa:  ${pm:-install it with your package manager}"
+      fi
     fi
   fi
+  (( max_images > 0 )) || img_hint=""      # pictures turned off (WIKI_IMAGES=0): nothing to say about them
   if [[ -n "${TMUX:-}" ]]; then osc_open=$'\ePtmux;\e\e]'; osc_close=$'\a\e\\'; else osc_open=$'\e]'; osc_close=$'\a'; fi
   cell_ratio=200     # height of a character cell in hundredths of its width
   if [[ -n "${WIKI_CELL_RATIO:-}" ]]; then
-    cell_ratio=$(awk -v r="$WIKI_CELL_RATIO" 'BEGIN { printf "%d", r * 100 }')
+    cell_ratio=$(LC_ALL=C awk -v r="$WIKI_CELL_RATIO" 'BEGIN { printf "%d", r * 100 }')
     is_num "$cell_ratio" && (( cell_ratio >= 120 && cell_ratio <= 320 )) || cell_ratio=200
   fi
 }
 
 query_cell_ratio() {   # ask the terminal for its size in pixels: exact picture heights, no gaps
   local resp="" h w
-  [[ -z "${WIKI_CELL_RATIO:-}" && "$img_proto" == iterm ]] || return 0
+  [[ -z "${WIKI_CELL_RATIO:-}" ]] && [[ "$img_proto" == iterm || "$img_proto" == kitty ]] || return 0
   printf '\033[14t' > /dev/tty
   IFS= read -rs -d t -t "$ask_t" resp < /dev/tty || return 0      # ESC [ 4 ; height ; width t
   resp=${resp#*[}
@@ -1558,6 +1985,14 @@ size_img() {   # <k> <cells wide> <max rows> -> img_cw[k], img_rows[k]
   img_cw[k]=$cw; img_rows[k]=$r
 }
 
+chafa_img() {   # <file> <w> <h>: chafa's lines for that size, made once (<file>.c.<w>.<h>)
+  # one frame: a chafa without --animate (< 1.10: Ubuntu 22.04, Debian 11) plays an animated GIF
+  # through, frame after frame with their delays; head keeps the first one and the closed pipe
+  # stops chafa at the next (kitty: a line a frame)
+  local n=$3; [[ "$img_proto" == kitty ]] && n=1
+  [[ -s "$1.c.$2.$3" ]] || chafa ${chafa_opts[@]+"${chafa_opts[@]}"} --size="${2}x${3}" "$1" 2>/dev/null | head -n "$n" > "$1.c.$2.$3"
+}
+
 draw_img() {   # <k> <row> <column>: picture k at that position
   local k=$1 r=$2 c=$3 f=${img_file[$1]} w=${img_cw[$1]} h=${img_rows[$1]} l i=0
   case "$img_proto" in
@@ -1565,24 +2000,28 @@ draw_img() {   # <k> <row> <column>: picture k at that position
       [[ -s "$f.b64" ]] || base64 < "$f" | tr -d '\n' > "$f.b64"
       printf '\033[%d;%dH%s1337;File=inline=1;width=%d;height=%d;preserveAspectRatio=1:' "$r" "$c" "$osc_open" "$w" "$h"
       cat "$f.b64"; printf '%s' "$osc_close" ;;
-    chafa)
-      [[ -s "$f.c.$w.$h" ]] || chafa --size="${w}x${h}" "$f" > "$f.c.$w.$h" 2>/dev/null
-      while IFS= read -r l; do
+    chafa|kitty)
+      chafa_img "$f" "$w" "$h"
+      while (( i < h )) && IFS= read -r l; do          # a line per row, never more than were kept (kitty: one line)
         printf '\033[%d;%dH%s' "$(( r + i ))" "$c" "$l"; i=$(( i + 1 ))
       done < "$f.c.$w.$h" ;;
   esac
 }
 
 emit_img() {   # <k>: picture k in the flow of the text (--once)
-  local k=$1 f=${img_file[$1]} w=${img_cw[$1]} h=${img_rows[$1]} l pad
+  local k=$1 f=${img_file[$1]} w=${img_cw[$1]} h=${img_rows[$1]} l pad i=0
   pad=$(( lm + (text_w - w) / 2 )); (( pad < 0 )) && pad=0
   case "$img_proto" in
     iterm)
       [[ -s "$f.b64" ]] || base64 < "$f" | tr -d '\n' > "$f.b64"
       printf '%s%s1337;File=inline=1;width=%d;height=%d;preserveAspectRatio=1:' "${spaces:0:$pad}" "$osc_open" "$w" "$h"
       cat "$f.b64"; printf '%s\n' "$osc_close" ;;
-    chafa)
-      chafa --size="${w}x${h}" "$f" 2>/dev/null | while IFS= read -r l; do printf '%s%s\n' "${spaces:0:$pad}" "$l"; done ;;
+    chafa|kitty)
+      chafa_img "$f" "$w" "$h"
+      while (( i < h )) && IFS= read -r l; do          # (an older chafa hides the cursor first, to show it after the last line)
+        [[ "${l:0:6}" == $'\e[?25l' ]] && l=${l:6}
+        printf '%s%s\n' "${spaces:0:$pad}" "$l"; i=$(( i + 1 ))
+      done < "$f.c.$w.$h" ;;
   esac
 }
 
@@ -1624,7 +2063,7 @@ wrap_words() {   # <text> <width> <most lines> -> wrapped[]; what does not fit e
 }
 
 build_info() {   # <width> <most lines> -> info_out[]: the fact box as lines, labels on the left
-  local w=$1 max=$2 i lw=0 vw part first l v
+  local w=$1 max=$2 i lw=0 vw part first l v hd=-1
   local -a parts=()
   info_out=()
   (( info_n > 0 && max > 0 )) && [[ "$infobox" != 0 ]] || return 0
@@ -1635,12 +2074,18 @@ build_info() {   # <width> <most lines> -> info_out[]: the fact box as lines, la
   (( lw > w / 3 )) && lw=$(( w / 3 ))
   vw=$(( w - lw - 2 )); (( vw < 8 )) && vw=8
   for (( i = 0; i < info_n; i++ )); do
-    if (( ${#info_out[@]} >= max - 1 )); then info_out+=("${faint}…${reset}"); break; fi
+    if (( ${#info_out[@]} >= max - 1 )); then              # cut: a heading with no fact under it goes
+      (( hd >= 0 )) && info_out=("${info_out[@]:0:hd}")
+      (( ${#info_out[@]} > 0 )) && info_out+=("${faint}…${reset}")
+      break
+    fi
     if [[ "${info_k[$i]}" == H ]]; then
+      hd=${#info_out[@]}
       (( ${#info_out[@]} > 0 )) && info_out+=("")
       info_out+=("${accent}${italic}${info_a[$i]:0:$w}${reset}")
       continue
     fi
+    hd=-1
     l=${info_a[$i]}; (( ${#l} > lw )) && l="${l:0:$(( lw - 1 ))}…"
     first=1
     IFS=$'\v' read -ra parts <<< "${info_b[$i]}"
@@ -1784,11 +2229,14 @@ build_doc() {
       info+="${info:+  ·  }$f"
     done
     [[ -n "$info" ]] && doc+=("${margin}${dim}${info}${reset}")
-    if [[ -n "$a_cats" ]]; then
-      while IFS= read -r line; do doc+=("${margin}${dim}${italic}${line}${reset}"); done < <(printf '%s\n' "$a_cats" | fold -s -w "$text_w")
+    if [[ -n "$a_cats" ]]; then              # GNU fold counts bytes: wrap_map, by display width, when there is perl
+      while IFS= read -r line; do doc+=("${margin}${dim}${italic}${line}${reset}"); done < <(printf '%s\n' "$a_cats" |
+        if (( have_perl )); then wrap_map "$text_w" /dev/null; else fold -s -w "$text_w"; fi)
     fi
   fi
-  if [[ -n "$a_url" ]]; then
+  if [[ -n "$a_url" && -z "$reset" ]]; then          # no styles (a file, a pipe): the address, whole
+    doc+=("${margin}${a_url}")
+  elif [[ -n "$a_url" ]]; then                       # a link the terminal opens (OSC 8)
     t=$a_url; (( ${#t} > text_w - 2 )) && t="${t:0:$(( text_w - 3 ))}…"
     doc+=("${margin}${dim}"$'\e]8;;'"${a_url}"$'\e\\'"↗ ${t}"$'\e]8;;\e\\'"${reset}")
   fi
@@ -2134,6 +2582,9 @@ flash() { printf '\033[%d;1H\033[2K%s%s%s%s' "$(( rows - 1 ))" "$margin" "$soft"
 
 draw_progress() {
   local row=$(( rows - 1 )) w cells left
+  # tick clears a message when its time is up, but tick does not run while the article is read
+  # aloud (or a menu is open): a message whose time is up is dropped here, never drawn again
+  if [[ -n "$msg" ]] && (( SECONDS >= msg_until )); then msg=""; fi
   if [[ -n "$msg" ]]; then
     w=$(( cols - lm - 2 )); (( w < 1 )) && w=1
     printf '\033[%d;1H\033[2K%s%s%s%s' "$row" "$margin" "$msg_style" "${msg:0:$w}" "$reset"
@@ -2192,6 +2643,7 @@ draw_bar() {
           "n=next|o=random|t=theme|e=related|/=search|r=read|?=more"
           "n=next|o=random|/=search|?=more"
           "n|o|/|?" )
+  [[ -n "$cur_dir" ]] || tiers=( "?=keys|q=quit" "?|q" )      # no article yet: none of its keys
   avail=$(( cols - 2 * lm - ${#rp} - 2 ))
   fit_hints "$avail" "${tiers[@]}"
   printf '\033[%d;1H\033[2K%s%s' "$rows" "$margin" "$hints"
@@ -2246,70 +2698,188 @@ reading=0; read_inplace=0; read_glyph="▶"; read_idx=0; rv_marked=-1; rv_fresh=
 
 plain_screen() { screen_dirty=1; printf '\033[?2026l\033[H\033[2J\033[?25h'; }      # for installers that print their progress
 
-py_ok() { "$1" -c 'import sys, venv, ensurepip; sys.exit(0 if (3, 10) <= sys.version_info[:2] < (3, 13) else 1)' >/dev/null 2>&1; }
-py_has() { "$py" -c 'import importlib.util as u, sys; sys.exit(0 if all(u.find_spec(m) for m in sys.argv[1:]) else 1)' "$@" 2>/dev/null; }
+# Python for the voice packages, from the wheels they have: Kokoro (misaki) 3.10-3.12; Piper and
+# onnxruntime up to 3.14 on Linux, but 3.12 on macOS (no newer wheels for Intel or macOS 12-13).
+py_top() { if [[ "${1:-}" == piper && "$OSTYPE" == linux* ]]; then echo 14; else echo 12; fi; }
+py_ok() {   # <python> [piper|kokoro] [module]: a version the engine has wheels for, with the module
+  # (ensurepip by default: it can make an environment; Debian and Ubuntu keep it in pythonX.Y-venv)
+  "$1" -c 'import sys, venv, importlib; importlib.import_module(sys.argv[2]); sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, int(sys.argv[1])) else 1)' \
+    "$(py_top "${2:-}")" "${3:-ensurepip}" >/dev/null 2>&1
+}
+py_stub() {   # <python>: Apple's /usr/bin/python3 without the developer tools, which only opens a dialog
+  [[ "$OSTYPE" == darwin* && "$(command -v "$1" 2>/dev/null)" == /usr/bin/python3 ]] && ! xcode-select -p >/dev/null 2>&1
+}
+py_has() { py_stub "$py" && return 1; "$py" -c 'import importlib.util as u, sys; sys.exit(0 if all(u.find_spec(m) for m in sys.argv[1:]) else 1)' "$@" 2>/dev/null; }
 
-tts_find_python() {   # prints a Python 3.10-3.12 (the voice packages need it), installing python@3.12 if there is none
-  local v c prefix
-  prefix=$(brew --prefix 2>/dev/null)
-  for v in 3.12 3.11 3.10; do
+tts_find_python() {   # <engine>: prints a Python the voice packages accept, installing one if there is none
+  local v c prefix vers="3.12 3.11 3.10" apt=0
+  [[ "$1" == piper && "$OSTYPE" == linux* ]] && vers="3.12 3.13 3.11 3.14 3.10"   # 3.12 first: one environment serves both
+  command -v brew >/dev/null 2>&1 && prefix=$(brew --prefix 2>/dev/null)
+  for v in $vers; do
     for c in "python$v" "/opt/homebrew/bin/python$v" "/usr/local/bin/python$v" "${prefix:+$prefix/opt/python@$v/bin/python$v}" "/usr/bin/python$v"; do
-      [[ -n "$c" ]] && command -v "$c" >/dev/null 2>&1 && py_ok "$c" && { command -v "$c"; return 0; }
+      [[ -n "$c" ]] && command -v "$c" >/dev/null 2>&1 && py_ok "$c" "$1" && { command -v "$c"; return 0; }
     done
   done
+  pm_find && [[ "${pkg_mgr##*/}" == apt-get ]] && apt=1
+  if (( apt )); then        # Debian, Ubuntu: the Python is there, venv's pip (ensurepip) is in pythonX.Y-venv
+    for v in $vers; do
+      c=/usr/bin/python$v
+      [[ -x "$c" ]] || continue
+      "$c" -c 'import venv' 2>/dev/null || continue
+      brew_install "python$v-venv" && py_ok "$c" "$1" && { echo "$c"; return 0; }
+      return 1              # refused or failed: uv is what is left
+    done
+    apt-cache show python3.12 >/dev/null 2>&1 || return 1      # Debian 11-13, Ubuntu 22.04, 25.04+: no python3.12
+  fi
   brew_install python@3.12 || return 1
   for c in "$(brew --prefix python@3.12 2>/dev/null)/bin/python3.12" python3.12; do
-    command -v "$c" >/dev/null 2>&1 && py_ok "$c" && { command -v "$c"; return 0; }
+    command -v "$c" >/dev/null 2>&1 && py_ok "$c" "$1" && { command -v "$c"; return 0; }
   done
   return 1
+}
+
+# tts_ask <question> <command> <name>: 0 to go ahead. Shows the command and asks on the terminal;
+# a "no" is remembered ($cache_dir/install_declined.<name>) until the engine is chosen again.
+# Without a terminal it only says what to run. WIKI_INSTALL_ASKED=1: the user has agreed already.
+tts_ask() {
+  local a mark="$cache_dir/install_declined.$3"
+  if [[ "${WIKI_INSTALL_ASKED:-}" == 1 ]]; then printf '%s\n' "$2" >&2; return 0; fi
+  if [[ -e "$mark" || ! -t 2 ]] || ! { : </dev/tty; } 2>/dev/null; then
+    printf '%s\n  to do it yourself:  %s\n' "${1%\?}" "$2" >&2; return 1
+  fi
+  printf '%s\n  %s\n[Y/n] ' "$1" "$2" >/dev/tty
+  IFS= read -r a </dev/tty || a=n
+  (( ui_active )) && printf '%s\n' "$a" >/dev/tty           # the reader's terminal does not echo
+  case "$a" in ''|[Yy]*) return 0 ;; esac
+  mkdir -p "$cache_dir"; : > "$mark"
+  return 1
+}
+tts_forget_declined() {   # an engine chosen just now (or --setup-voice): what it needs may be asked for again
+  rm -f "$cache_dir"/install_declined.{python*,uv,espeak-ng,espeak,alsa-utils,pulseaudio-utils,ffmpeg} 2>/dev/null
+  return 0
+}
+
+# uv, the last resort where the system has no Python the packages accept (Debian 13, Ubuntu 25.04+,
+# Arch, macOS without Homebrew…): it brings its own Python 3.12, kept in $data_dir/uv.
+tts_uv() {   # prints the uv command; downloads uv into $data_dir/uv if the user agrees
+  local d="$data_dir/uv" u
+  command -v uv 2>/dev/null && return 0
+  for u in "$d/uv" "$d/bin/uv"; do [[ -x "$u" ]] && { echo "$u"; return 0; }; done
+  tts_ask "No Python here suits the voice packages. Download uv, which brings its own (about 50 MB, into $d)?" \
+    "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=\"$d\" UV_NO_MODIFY_PATH=1 sh" uv || return 1
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR="$d" UV_NO_MODIFY_PATH=1 sh >&2 \
+    || { echo "error: uv could not be installed" >&2; return 1; }
+  for u in "$d/uv" "$d/bin/uv"; do [[ -x "$u" ]] && { echo "$u"; return 0; }; done
+  echo "error: uv was not found in $d after its installer" >&2
+  return 1
+}
+
+tts_can() {   # <engine>: 0 when it can work on this system; else 1, with the reason in $tts_why
+  tts_why=""
+  case "$1" in
+    piper|kokoro)     # pip has no onnxruntime or torch for musl (Alpine) or 32-bit systems (armv7, i686)
+      case "$(uname -m)" in x86_64|amd64|aarch64|arm64) ;; *) tts_why="there are no packages of it for $(uname -m)" ;; esac
+      [[ "$(getconf LONG_BIT 2>/dev/null)" == 32 ]] && tts_why="there are no packages of it for 32-bit systems"
+      [[ "$OSTYPE" == *musl* ]] && tts_why="there are no packages of it for musl systems (Alpine)"
+      # Intel Macs: torch stops at 2.2, transformers wants 2.6 (a Rosetta shell says x86_64 on Apple Silicon)
+      [[ "$1" == kokoro && "$OSTYPE" == darwin* && "$(PATH=$PATH:/usr/sbin sysctl -n hw.optional.arm64 2>/dev/null)" != 1 ]] \
+        && tts_why="PyTorch for Intel Macs is too old for it" ;;
+  esac
+  [[ -z "$tts_why" ]]
+}
+kokoro_size() {   # what Kokoro installs: for an NVIDIA card on Linux, PyTorch comes with its CUDA libraries
+  if [[ "$OSTYPE" == linux* ]] && command -v nvidia-smi >/dev/null 2>&1; then echo "about 6 GB with PyTorch for CUDA"
+  else echo "about 1 GB with PyTorch"; fi
+}
+tts_pip() {   # pip install into the environment; its downloads wait in $cache_dir/pip until all went in
+  PIP_CACHE_DIR="$cache_dir/pip" "$venv_dir/bin/python" -m pip install --disable-pip-version-check "$@" 2>&1 | tee -a "$install_log" >&2
 }
 
 # tts_install piper|kokoro [force]: the Python packages go into the reader's own environment
 # (Homebrew's and Apple's Python refuse system-wide installs).
 tts_install() {
-  local pkgs pybin marker="$cache_dir/install_failed.$1"
+  local pybin uvb marker="$cache_dir/install_failed.$1"
+  local -a pkgs
   case "$1" in
-    piper)  pkgs="piper-tts" ;;
-    kokoro) pkgs="kokoro soundfile" ;;
-    *) echo "usage: $self --setup-voice piper|kokoro" >&2; return 2 ;;
+    piper)  pkgs=(piper-tts) ;;
+    kokoro) pkgs=(kokoro soundfile "misaki[zh]") ;;     # Chinese; the other languages use misaki's own espeak-ng
+    *) echo "usage: $prog --setup-voice piper|kokoro" >&2; return 2 ;;
   esac
-  if [[ -e "$marker" && "${2:-}" != force ]]; then
+  tts_can "$1" || { echo "error: $1 cannot be installed here: $tts_why — choose another voice in the settings (c)" >&2; return 1; }
+  if [[ "${2:-}" == force ]]; then tts_forget_declined
+  elif [[ -e "$marker" ]]; then
     echo "the $1 installation failed earlier (log: $install_log)." >&2
-    echo "choose the engine again in the settings to retry, or run: $self --setup-voice $1" >&2
+    echo "choose the engine again in the settings to retry, or run: $prog --setup-voice $1" >&2
     return 1
   fi
   mkdir -p "$cache_dir"; rm -f "$marker"
-  if [[ ! -x "$venv_dir/bin/python" ]] || ! py_ok "$venv_dir/bin/python"; then
-    pybin=$(tts_find_python) || { echo "error: no Python 3.10-3.12 available for the voice packages" >&2; : > "$marker"; return 1; }
-    [[ -d "$venv_dir" ]] && echo "replacing the old Python environment: the voice packages need Python 3.10-3.12" >&2
-    rm -rf "$venv_dir"; mkdir -p "$data_dir"
-    echo "creating a Python environment with $("$pybin" --version 2>&1) in $venv_dir" >&2
-    "$pybin" -m venv "$venv_dir" >&2 || { echo "error: could not create the Python environment" >&2; : > "$marker"; return 1; }
+  if [[ ! -x "$venv_dir/bin/python" ]] || ! py_ok "$venv_dir/bin/python" "$1" pip; then
+    if pybin=$(tts_find_python "$1"); then
+      [[ -d "$venv_dir" ]] && echo "replacing the old Python environment: its Python does not suit $1" >&2
+      rm -rf "$venv_dir"; mkdir -p "$data_dir"
+      echo "creating a Python environment with $("$pybin" --version 2>&1) in $venv_dir" >&2
+      "$pybin" -m venv "$venv_dir" >&2 || { echo "error: could not create the Python environment" >&2; : > "$marker"; return 1; }
+    elif uvb=$(tts_uv); then
+      [[ -d "$venv_dir" ]] && echo "replacing the old Python environment: its Python does not suit $1" >&2
+      rm -rf "$venv_dir"; mkdir -p "$data_dir"
+      echo "creating a Python environment with uv (Python 3.12) in $venv_dir" >&2
+      # --seed: pip in it (installs go through python -m pip); uv's Python stays beside uv
+      UV_PYTHON_INSTALL_DIR="$data_dir/uv/python" "$uvb" venv --seed --python 3.12 "$venv_dir" >&2 \
+        || { echo "error: uv could not create the Python environment" >&2; rm -rf "$venv_dir"; : > "$marker"; return 1; }
+    else
+      echo "error: no Python for $1 (3.10-3.$(py_top "$1")) was found or could be installed" >&2; : > "$marker"; return 1
+    fi
   fi
-  echo "installing $pkgs (first time only$([[ $1 == kokoro ]] && echo '; Kokoro brings PyTorch, about 1 GB'))…" >&2
-  # shellcheck disable=SC2086
-  if ! "$venv_dir/bin/python" -m pip install --disable-pip-version-check $pkgs 2>&1 | tee "$install_log" >&2; then
-    echo "error: pip install $pkgs failed (log: $install_log)" >&2
+  : > "$install_log"
+  if [[ "$1" == kokoro && "$OSTYPE" == linux* ]] && ! command -v nvidia-smi >/dev/null 2>&1 \
+     && ! "$venv_dir/bin/python" -c 'import torch' >/dev/null 2>&1; then
+    # PyPI's torch for Linux brings about 3 GB of CUDA libraries; without an NVIDIA card the CPU build does
+    echo "installing PyTorch, the CPU build (first time only, about 200 MB)…" >&2
+    if ! tts_pip --index-url https://download.pytorch.org/whl/cpu torch; then
+      echo "error: pip install torch failed (log: $install_log)" >&2
+      : > "$marker"; return 1
+    fi
+  fi
+  echo "installing ${pkgs[*]} (first time only$([[ $1 == kokoro ]] && echo "; $(kokoro_size)"))…" >&2
+  if ! tts_pip "${pkgs[@]}"; then
+    echo "error: pip install ${pkgs[*]} failed (log: $install_log)" >&2
     : > "$marker"; return 1
   fi
+  rm -rf "$cache_dir/pip"
   py="$venv_dir/bin/python"
 }
 
+pulse_answers() {   # a PulseAudio or PipeWire-pulse server answers (without one paplay fails at once)
+  command -v pactl >/dev/null 2>&1 || return 0
+  if command -v timeout >/dev/null 2>&1; then timeout 3 pactl info; else pactl info; fi >/dev/null 2>&1
+}
 tts_play_cmd() {   # how to play a WAV file (blocking)
   if command -v afplay >/dev/null 2>&1; then echo afplay
-  elif command -v paplay >/dev/null 2>&1; then echo paplay
+  elif command -v paplay >/dev/null 2>&1 && pulse_answers; then echo paplay
+  elif command -v pw-play >/dev/null 2>&1 && [[ -n "${PIPEWIRE_REMOTE:-}" || -S "${XDG_RUNTIME_DIR:-/nonexistent}/pipewire-0" ]]; then echo pw-play
   elif command -v aplay >/dev/null 2>&1; then echo "aplay -q"
   elif command -v ffplay >/dev/null 2>&1; then echo "ffplay -nodisp -autoexit -loglevel quiet"
   elif command -v play >/dev/null 2>&1; then echo "play -q"
   fi
 }
+tts_need_player() {   # nothing plays WAV files: the smallest player that will
+  [[ -n "$(tts_play_cmd)" ]] && return 0
+  if pm_find && [[ "${pkg_mgr##*/}" == brew ]]; then need_cmd ffplay ffmpeg || return 1    # Homebrew: no alsa-utils, pulseaudio-utils
+  elif [[ -n "${WSL_DISTRO_NAME:-}${PULSE_SERVER:-}" || -S "${XDG_RUNTIME_DIR:-/nonexistent}/pulse/native" ]]; then
+    need_cmd paplay pulseaudio-utils || return 1     # a PulseAudio / PipeWire server: desktops, WSLg (no ALSA device)
+  else need_cmd aplay alsa-utils || return 1; fi
+  [[ -n "$(tts_play_cmd)" ]] && return 0
+  echo "error: no sound server answers, so nothing can play the voice ($prog --doctor)" >&2
+  return 1
+}
 
 tts_ensure() {   # [check]: is the chosen engine usable? Without "check", install what is missing.
   local check=${1:-}
+  local -a mods
   case "$tts_engine" in
     say)
       command -v say >/dev/null 2>&1 && return 0
-      [[ -n "$check" ]] || echo "\"say\" exists only on macOS: choose Piper or Kokoro in the settings" >&2
+      [[ -n "$check" ]] || echo "\"say\" exists only on macOS: choose Piper, Kokoro or espeak-ng in the settings" >&2
       return 1 ;;
     espeak-ng|espeak)
       command -v "$tts_engine" >/dev/null 2>&1 && return 0
@@ -2317,18 +2887,13 @@ tts_ensure() {   # [check]: is the chosen engine usable? Without "check", instal
       need_cmd "$tts_engine" ;;
     piper)
       if ! py_has piper; then [[ -n "$check" ]] && return 1; tts_install piper || return 1; fi
-      [[ -n "$(tts_play_cmd)" ]] && return 0
-      [[ -n "$check" ]] && return 1
-      need_cmd ffplay ffmpeg ;;
-    kokoro)
-      if ! py_has kokoro soundfile numpy; then [[ -n "$check" ]] && return 1; tts_install kokoro || return 1; fi
-      if [[ "$lang" != en ]] && ! command -v espeak-ng >/dev/null 2>&1; then
-        [[ -n "$check" ]] && return 1
-        need_cmd espeak-ng espeak-ng || return 1
-      fi
-      [[ -n "$(tts_play_cmd)" ]] && return 0
-      [[ -n "$check" ]] && return 1
-      need_cmd ffplay ffmpeg ;;
+      [[ -n "$check" && -z "$(tts_play_cmd)" ]] && return 1
+      tts_need_player ;;
+    kokoro)           # misaki brings its own espeak-ng; Chinese needs its zh extras
+      mods=(kokoro soundfile numpy); [[ "$lang" == zh ]] && mods+=(jieba pypinyin pypinyin_dict cn2an ordered_set)
+      if ! py_has "${mods[@]}"; then [[ -n "$check" ]] && return 1; tts_install kokoro || return 1; fi
+      [[ -n "$check" && -z "$(tts_play_cmd)" ]] && return 1
+      tts_need_player ;;
     cmd)
       [[ -n "${WIKI_TTS_CMD:-}" ]] && return 0
       [[ -n "$check" ]] || echo "WIKI_TTS=cmd needs WIKI_TTS_CMD: a command that speaks the sentence on its stdin" >&2
@@ -2340,10 +2905,11 @@ tts_ensure() {   # [check]: is the chosen engine usable? Without "check", instal
 }
 
 # the voice of each engine follows the article language unless one was chosen
+say_lang() { if [[ "$lang" == no ]]; then echo nb; else echo "$lang"; fi; }    # Apple's code for it: Norwegian is nb_NO
 tts_say_voice() {
   # the voice chosen in the settings when it is of the article language, else the first one of
-  # that language (for English: the system voice)
-  say -v '?' 2>/dev/null | awk -v l="$lang" -v want="${WIKI_VOICE:-}" 'match($0, / [a-z][a-z][a-z]?_[A-Z][A-Z]+ /) {
+  # that language (for English: the system voice). Arabic is ar_001.
+  say -v '?' 2>/dev/null | awk -v l="$(say_lang)" -v want="${WIKI_VOICE:-}" 'match($0, / [a-z][a-z][a-z]?_([A-Z][A-Z]+|[0-9][0-9][0-9]) /) {
       if (substr($0, RSTART + 1, length(l) + 1) != l "_") next
       name = substr($0, 1, RSTART - 1); gsub(/ +$/, "", name)
       if (name == want) { found = 1; print name; exit }
@@ -2361,6 +2927,11 @@ piper_lang_voice() {   # a Piper voice for the article language, when one is kno
     hu) echo hu_HU-anna-medium ;;       no|nb) echo no_NO-talesyntese-medium ;; ro) echo ro_RO-mihai-medium ;;
     el) echo el_GR-rapunzelina-low ;;   ca) echo ca_ES-upc_ona-medium ;;   ar) echo ar_JO-kareem-medium ;;
     zh) echo zh_CN-huayan-medium ;;     vi) echo vi_VN-vais1000-medium ;;  fa) echo fa_IR-amir-medium ;;
+    bg) echo bg_BG-dimitar-medium ;;    he) echo he_IL-saspeech-medium ;;  hi) echo hi_IN-pratham-medium ;;
+    id) echo id_ID-news_tts-medium ;;   ka) echo ka_GE-natia-medium ;;     ko) echo ko_KR-kss-medium ;;
+    sk) echo sk_SK-lili-medium ;;       sl) echo sl_SI-artur-medium ;;     sr) echo sr_RS-serbski_institut-medium ;;
+    lt) echo lt_LT-ingute-medium ;;     lv) echo lv_LV-aivars-medium ;;    et) echo et_EE-news-medium ;;
+    cy) echo cy_GB-bu_tts-medium ;;     is) echo is_IS-bui-medium ;;       sw) echo sw_CD-lanfrica-medium ;;
     *)  return 1 ;;
   esac
 }
@@ -2368,28 +2939,29 @@ tts_piper_voice() {   # a voice chosen in the settings is used for its own langu
   if [[ "${WIKI_PIPER_VOICE:-}" == "${lang}_"* ]]; then echo "$WIKI_PIPER_VOICE"; return; fi
   piper_lang_voice || echo en_US-lessac-medium
 }
-kokoro_has_lang() { case "$lang" in en|es|fr|hi|it|ja|pt|zh) return 0 ;; esac; return 1; }
+kokoro_has_lang() { case "$lang" in en|es|fr|hi|it|pt|zh) return 0 ;; esac; return 1; }   # ja needs pyopenjtalk: a C++ build
 tts_kokoro_voice() {
   local v=${WIKI_KOKORO_VOICE:-}
-  case "$lang:${v:0:1}" in en:a|en:b|es:e|fr:f|hi:h|it:i|ja:j|pt:p|zh:z) echo "$v"; return ;; esac
+  case "$lang:${v:0:1}" in en:a|en:b|es:e|fr:f|hi:h|it:i|pt:p|zh:z) echo "$v"; return ;; esac
   case "$lang" in
     fr) echo ff_siwis ;; es) echo ef_dora ;; it) echo if_sara ;; pt) echo pf_dora ;;
-    hi) echo hf_alpha ;; ja) echo jf_alpha ;; zh) echo zf_xiaobei ;; *) echo af_heart ;;
+    hi) echo hf_alpha ;; zh) echo zf_xiaobei ;; *) echo af_heart ;;
   esac
 }
 say_lang_voice() {   # an Apple voice of the article language, if one is installed
-  say -v '?' 2>/dev/null | awk -v l="$lang" 'match($0, / [a-z][a-z][a-z]?_[A-Z][A-Z]+ /) {
+  say -v '?' 2>/dev/null | awk -v l="$(say_lang)" 'match($0, / [a-z][a-z][a-z]?_([A-Z][A-Z]+|[0-9][0-9][0-9]) /) {
     if (substr($0, RSTART + 1, length(l) + 1) == l "_") { name = substr($0, 1, RSTART - 1); gsub(/ +$/, "", name); print name; exit } }'
 }
 # tts_resolve: the engine that reads the article language — the chosen one, or the nearest that
 # has a voice for it. $tts_note says so when it is another one.
 tts_resolve() {
-  local was=$tts_engine who
+  local was=$tts_engine who r=""
   tts_engine=$tts_choice; tts_note=""
   if [[ "$tts_engine" == kokoro ]] && ! kokoro_has_lang; then tts_engine=piper; fi
   if [[ "$tts_engine" == piper && "$(tts_piper_voice)" != "${lang}_"* ]]; then
-    # Piper has no voice for it (it would read with its English one): an Apple voice, if any
-    if command -v say >/dev/null 2>&1 && [[ -n "$(say_lang_voice)" ]]; then tts_engine=say
+    # Piper has no voice for it (it would read with its English one): an Apple voice or espeak-ng, if one has
+    if [[ "$OSTYPE" == darwin* ]] && command -v say >/dev/null 2>&1 && [[ -n "$(say_lang_voice)" ]]; then tts_engine=say
+    elif command -v espeak-ng >/dev/null 2>&1 && [[ "$(tts_espeak_voice espeak-ng)" == "$lang" ]]; then tts_engine=espeak-ng
     else
       tts_engine=$tts_choice
       tts_note="no voice is known for “${lang}”: it is read with the voice of another language"
@@ -2398,15 +2970,27 @@ tts_resolve() {
   if [[ "$tts_engine" != "$tts_choice" ]]; then
     case "$tts_choice" in kokoro) who=Kokoro ;; piper) who=Piper ;; *) who=$tts_choice ;; esac
     case "$tts_engine" in
-      piper) tts_note="${who} has no voice for “${lang}”: Piper reads it ($(tts_piper_voice))" ;;
-      say)   tts_note="${who} has no voice for “${lang}”: the Apple voice $(say_lang_voice) reads it" ;;
+      piper)     r="Piper reads it ($(tts_piper_voice))" ;;
+      say)       r="the Apple voice $(say_lang_voice) reads it" ;;
+      espeak-ng) r="espeak-ng reads it" ;;
     esac
+    tts_note="${who} has no voice for “${lang}”: $r"
+  fi
+  if [[ "$tts_engine" == espeak* && "$lang" != simple ]] && command -v "$tts_engine" >/dev/null 2>&1 \
+     && [[ "$(tts_espeak_voice)" != "$lang" ]]; then
+    tts_note="espeak-ng has no voice for “${lang}”: it is read with the English one"
   fi
   if [[ "$was" != "$tts_engine" ]]; then tts_cache_reset; [[ "$was" == kokoro ]] && kokoro_reset; fi
   return 0
 }
 tts_kokoro_lang() { local v; v=$(tts_kokoro_voice); echo "${v:0:1}"; }
-tts_speed() { awk -v r="$tts_rate" 'BEGIN { printf "%.2f", r / 180 }'; }      # 180 words a minute = 1.0×
+tts_speed() { LC_ALL=C awk -v r="$tts_rate" 'BEGIN { printf "%.2f", r / 180 }'; }      # 180 words a minute = 1.0× (C: "1.10", never "1,10")
+tts_espeak_voice() {   # [espeak command]: the article language when espeak knows it, else English
+  local v=$lang
+  [[ "$v" == simple ]] && v=en
+  "${1:-$tts_engine}" --voices="$v" 2>/dev/null | awk 'NR > 1 { f = 1 } END { exit !f }' && { echo "$v"; return 0; }
+  echo en
+}
 tts_rate_label() { if [[ "$tts_engine" == say || "$tts_engine" == espeak* ]]; then echo "$tts_rate wpm"; else echo "$(tts_speed)×"; fi; }
 tts_cache_reset() { tts_gen=$(( tts_gen + 1 )); tts_ready=0; }
 
@@ -2444,13 +3028,24 @@ tts_prepare() {
   tts_ready=1
 }
 
-tts_piper_prepare() {   # download the voice once
-  local v; v=$(tts_piper_voice)
-  [[ -s "$piper_dir/$v.onnx" ]] && return 0
+tts_piper_prepare() {   # download the voice once; a download cut short leaves only .part files
+  local v base u e; v=$(tts_piper_voice)
+  [[ -s "$piper_dir/$v.onnx" && -s "$piper_dir/$v.onnx.json" ]] && return 0
   mkdir -p "$piper_dir"
-  plain_screen; printf '\n  %sdownloading the Piper voice %s…%s\n' "$dim" "$v" "$reset"
-  "$py" -m piper.download_voices --data-dir "$piper_dir" "$v" >"$tmpdir/piper.log" 2>&1 && return 0
-  printf '  %scould not download it: %s%s\n' "$warn" "$(tail -n 1 "$tmpdir/piper.log")" "$reset"
+  plain_screen; printf '\n  %sdownloading the Piper voice %s (once)…%s\n\n' "$dim" "$v" "$reset"
+  # en_US-lessac-medium -> en/en_US/lessac/medium/en_US-lessac-medium (pt_PT-tugão-medium needs the %-encoding)
+  base=$(jq -rn --arg v "$v" '$v | capture("^(?<f>[^_]+)_(?<r>[^-]+)-(?<n>[^-]+)-(?<q>.+)$") | [.f, .f + "_" + .r, .n, .q, $v] | map(@uri) | join("/")' 2>/dev/null)
+  u="https://huggingface.co/rhasspy/piper-voices/resolve/main/$base"
+  : > "$tmpdir/piper.log"
+  if [[ -n "$base" ]] \
+     && curl -fsSL --retry 2 --connect-timeout 20 --speed-limit 1024 --speed-time 30 -o "$piper_dir/$v.onnx.json.part" "$u.onnx.json" 2>"$tmpdir/piper.log" \
+     && curl -fL --progress-bar --retry 2 --connect-timeout 20 --speed-limit 1024 --speed-time 30 -o "$piper_dir/$v.onnx.part" "$u.onnx"; then
+    mv -f "$piper_dir/$v.onnx.json.part" "$piper_dir/$v.onnx.json"; mv -f "$piper_dir/$v.onnx.part" "$piper_dir/$v.onnx"
+    return 0
+  fi
+  rm -f "$piper_dir/$v.onnx.part" "$piper_dir/$v.onnx.json.part"
+  e=$(grep -v '^[[:space:]]*$' "$tmpdir/piper.log" 2>/dev/null | tail -n 1)
+  printf '\n  %scould not download it%s%s\n' "$warn" "${e:+: $e}" "$reset"
   return 1
 }
 
@@ -2547,7 +3142,7 @@ tts_synth() {   # <index>: make its WAV. piper: now. kokoro: queued to the worke
   [[ -s "$out" ]] && return 0
   if [[ "$tts_engine" == piper ]]; then
     if "$py" -m piper -m "$(tts_piper_voice)" --data-dir "$piper_dir" -f "$out.part" \
-         --length-scale "$(awk -v r="$tts_rate" 'BEGIN { printf "%.2f", 180 / r }')" \
+         --length-scale "$(LC_ALL=C awk -v r="$tts_rate" 'BEGIN { printf "%.2f", 180 / r }')" \
          -- "${sents[$i]}" >/dev/null 2>>"$tmpdir/piper.log"; then
       mv -f "$out.part" "$out"
     else
@@ -2560,12 +3155,12 @@ tts_synth() {   # <index>: make its WAV. piper: now. kokoro: queued to the worke
   fi
 }
 
-tts_speak_idx() {   # <index>: returns when the sentence has been spoken
-  local i=$1 f
+tts_speak_idx() {   # <index>: returns when the sentence has been spoken; what went wrong is in $tmpdir/tts.err
+  local i=$1 f e="$tmpdir/tts.err"
   case "$tts_engine" in
-    say)     printf '%s\n' "${sents[$i]}" | say ${say_voice:+-v "$say_voice"} -r "$tts_rate" ;;
-    espeak*) printf '%s\n' "${sents[$i]}" | "$tts_engine" --stdin -s "$tts_rate" -v "$lang" >/dev/null 2>&1 ;;
-    cmd)     printf '%s\n' "${sents[$i]}" | TTS_RATE="$tts_rate" TTS_SPEED="$(tts_speed)" TTS_LANG="$lang" bash -c "$WIKI_TTS_CMD" ;;
+    say)     printf '%s\n' "${sents[$i]}" | say ${say_voice:+-v "$say_voice"} -r "$tts_rate" 2>"$e" ;;
+    espeak*) printf '%s\n' "${sents[$i]}" | "$tts_engine" --stdin -s "$tts_rate" -v "${espeak_voice:-$lang}" >/dev/null 2>"$e" ;;
+    cmd)     printf '%s\n' "${sents[$i]}" | TTS_RATE="$tts_rate" TTS_SPEED="$(tts_speed)" TTS_LANG="$lang" bash -c "$WIKI_TTS_CMD" 2>"$e" ;;
     piper|kokoro)
       f=$(tts_wav "$i")
       if [[ ! -s "$f" ]]; then
@@ -2573,12 +3168,15 @@ tts_speak_idx() {   # <index>: returns when the sentence has been spoken
           if (( pre_idx == i )) && [[ -n "$pre_pid" ]] && kill -0 "$pre_pid" 2>/dev/null; then :; else tts_synth "$i"; fi
         fi
         while [[ ! -s "$f" ]]; do
-          [[ -e "$f.failed" ]] && return 1
-          [[ "$tts_engine" == kokoro ]] && ! kill -0 "$kokoro_pid" 2>/dev/null && return 1
+          if [[ -e "$f.failed" ]] || { [[ "$tts_engine" == kokoro ]] && ! kill -0 "$kokoro_pid" 2>/dev/null; }; then
+            grep -v -e '^[[:space:]]*$' -e '^DONE ' -e '^READY' "$tmpdir/$tts_engine.log" 2>/dev/null | tail -n 1 > "$e"
+            return 1
+          fi
           sleep 0.1
         done
       fi
-      $play_cmd "$f" >/dev/null 2>&1 ;;
+      [[ -n "$play_cmd" ]] || { echo "nothing here plays WAV files" > "$e"; return 1; }
+      $play_cmd "$f" >/dev/null 2>"$e" ;;
   esac
 }
 
@@ -2595,7 +3193,7 @@ tts_wrap() {   # <width>: wrap[k] = sentence k as lines, wrapn[k] = how many
       if [[ -n "$buf" ]]; then buf="$buf"$'\n'"$l"; else buf=$l; fi
       n=$(( n + 1 ))
     fi
-  done < <(printf "%s\n${M_IMG}\n" "${sents[@]}" | fold -s -w "$1")
+  done < <(printf "%s\n${M_IMG}\n" "${sents[@]}" | if (( have_perl )); then wrap_map "$1" /dev/null; else fold -s -w "$1"; fi)
   wrap_w=$1
 }
 
@@ -2711,11 +3309,12 @@ read_show() {   # <state glyph> <sentence>: show where the reading is
 # tts_player <first sentence> [1: draw the page first] [1: start paused]
 tts_player() {   # background: speaks sents[<start>..]; obeys the command in $tmpdir/tts.cmd on SIGUSR1
   local idx=$1 paused=${3:-0} child="" rc cmd words15 j target pre_pid="" pre_idx=-1 say_voice="" play_cmd gen=0 g stopping=0
-  local view_start=0 view_end=-1 wrap_w=0 rate_label k_pause k_jump k_speed k_next k_stop
+  local view_start=0 view_end=-1 wrap_w=0 rate_label k_pause k_jump k_speed k_next k_stop espeak_voice="" fails=0 t0
   local -a wrap=() wrapn=()
   rv_fresh=${2:-0}; rv_marked=-1; reading=$read_inplace
   play_cmd=$(tts_play_cmd)
   [[ "$tts_engine" == say ]] && say_voice=$(tts_say_voice)
+  [[ "$tts_engine" == espeak* ]] && espeak_voice=$(tts_espeak_voice)
   rate_label=$(tts_rate_label)
   k_pause=$(kbd Space pause); k_jump=$(kbd '← →' '15 s'); k_speed=$(kbd '+ −' speed); k_next=$(kbd n next); k_stop=$(kbd s stop)
   handle() {
@@ -2766,6 +3365,7 @@ tts_player() {   # background: speaks sents[<start>..]; obeys the command in $tm
       continue
     fi
     [[ "$tts_engine" == kokoro ]] && tts_synth "$idx"          # queued first, so it is made before the next one
+    t0=$SECONDS
     tts_speak_idx "$idx" & child=$!
     read_show "▶" "$idx"
     if (( gen != g )); then kill_tree "$child"; wait "$child" 2>/dev/null; child=""; continue; fi
@@ -2779,6 +3379,17 @@ tts_player() {   # background: speaks sents[<start>..]; obeys the command in $tm
     fi
     wait "$child" 2>/dev/null; rc=$?; child=""
     (( rc > 128 || gen != g )) && continue     # a command came in: idx and paused are already updated
+    # a voice or player that fails at once (no sound device or server, no voice for the language…)
+    # would race through the article in silence: three in a row stop the reading, saying why
+    if (( rc != 0 )) && { (( SECONDS - t0 < 2 )) || [[ "$tts_engine" == piper || "$tts_engine" == kokoro ]]; }; then
+      fails=$(( fails + 1 ))
+      if (( fails >= 3 )); then
+        printf '%s\t%s\n' "$idx" "$(grep -v '^[[:space:]]*$' "$tmpdir/tts.err" 2>/dev/null | tail -n 1)" > "$tmpdir/tts.failed"
+        break
+      fi
+    else
+      fails=0
+    fi
     idx=$(( idx + 1 ))
   done
   [[ -n "$pre_pid" ]] && kill_tree "$pre_pid"
@@ -2798,13 +3409,14 @@ tts_stop() {
   kill_tree "$tts_player_pid"; tts_player_pid=""
 }
 
-tts_choose() {   # the first r: which voice? Asked once, changed in the settings.
-  local f="$tmpdir/engines.tsv"
+tts_choose() {   # the first r: which voice? Asked once, changed in the settings. Only what can work here.
+  local f="$tmpdir/engines.tsv" mac=0
+  [[ "$OSTYPE" == darwin* ]] && command -v say >/dev/null 2>&1 && mac=1      # (GNUstep has a "say" for Linux)
   {
-    command -v say >/dev/null 2>&1 && printf 'Apple voice\tinstant. Robotic unless a Premium voice is downloaded in System Settings\n'
-    printf 'Piper\tnatural and light — installs about 100 MB the first time\n'
-    printf 'Kokoro\tthe most natural — installs about 1 GB (PyTorch) and a 330 MB model the first time\n'
-    command -v say >/dev/null 2>&1 || printf 'espeak-ng\tbasic, no download\n'
+    (( mac )) && printf 'Apple voice\tinstant. Robotic unless a Premium voice is downloaded in System Settings\n'
+    tts_can piper && printf 'Piper\tnatural and light — installs about 100 MB the first time\n'
+    tts_can kokoro && printf 'Kokoro\tthe most natural — installs %s, and a 330 MB model, the first time\n' "$(kokoro_size)"
+    (( mac )) || printf 'espeak-ng\tbasic and light, many languages%s\n' "$(command -v espeak-ng >/dev/null 2>&1 || echo ' — installs the espeak-ng package')"
   } > "$f"
   choose_verb=choose
   choose_list "${bold}Which voice should read the articles?${reset}  ${dim}asked once — the settings (c) change it${reset}" "$f" || return 1
@@ -2813,7 +3425,8 @@ tts_choose() {   # the first r: which voice? Asked once, changed in the settings
   esac
   WIKI_TTS=$tts_choice; save_setting WIKI_TTS "$tts_choice"
   tts_engine=""; tts_resolve
-  rm -f "$cache_dir/install_failed.$tts_engine"
+  rm -f "$cache_dir/install_failed.$tts_engine" "$cache_dir/install_failed.$tts_choice"
+  tts_forget_declined
   tts_cache_reset; kokoro_reset
   return 0
 }
@@ -2840,7 +3453,7 @@ tts_get_ready() {   # engine chosen, installed, voice loaded; 1 (with the reason
 # tts_mode: read the article on screen. $tts_end says how it ended:
 # finished | stopped | next | quit | unavailable
 tts_mode() {
-  local start=0 fresh=0 paused=0 again pos_i pos_p pos_paused orows ocols
+  local start=0 fresh=0 paused=0 again pos_i pos_p pos_paused orows ocols t_start touched=0 why
   tts_end=unavailable; tts_restore=light
   [[ -n "$cur_dir" ]] || return 0
   screen_dirty=0
@@ -2861,7 +3474,7 @@ tts_mode() {
       (( fs > 0 )) && start=$fs
     fi
   fi
-  tts_end=finished
+  tts_end=finished; t_start=$SECONDS; rm -f "$tmpdir/tts.failed"
   while :; do              # one round per player: a window resize lays the page out again
     : > "$tmpdir/tts.cmd"
     printf '%s %s %s\n' "$start" "$pg" "$paused" > "$tmpdir/tts.pos"
@@ -2878,6 +3491,9 @@ tts_mode() {
         fi
         continue
       fi
+      case "$key" in
+        ' '|LEFT|,|'<'|RIGHT|.|'>'|DOWN|PGDN|j|UP|PGUP|k|HOME|g) touched=1 ;;
+      esac
       case "$key" in
         ' ')            tts_send toggle ;;
         LEFT|,|'<')     tts_send back ;;
@@ -2900,10 +3516,19 @@ tts_mode() {
     layout_article; tts_prepare
     start=0; is_num "$pos_i" && (( pos_i < tts_n )) && start=$pos_i
     paused=0; [[ "$pos_paused" == 1 ]] && paused=1
-    fresh=1
+    fresh=1; touched=1
   done
   [[ -n "$tts_player_pid" ]] && wait "$tts_player_pid" 2>/dev/null
   tts_player_pid=""
+  if [[ -e "$tmpdir/tts.failed" ]]; then           # the voice failed at every try: stop (radio too), saying why
+    IFS=$'\t' read -r pos_i why < "$tmpdir/tts.failed"; rm -f "$tmpdir/tts.failed"
+    why=${why//[[:cntrl:]]/ }
+    tts_end=unavailable
+    set_msg "no sound: ${why:-the voice failed at once (no sound device or server, or no voice for “${lang}”)} — $prog --doctor" 10 warn
+  elif [[ "$tts_end" == finished ]] && (( ! touched && tts_n - start > 8 && (SECONDS - t_start) * 4 <= tts_n - start )); then
+    tts_end=unavailable                            # a quarter of a second a sentence or less: the voice returns without speaking
+    set_msg "the voice returned at once without speaking — $prog --doctor" 10 warn
+  fi
   if (( read_inplace )); then      # stay on the page where the reading was
     pos_i=0; pos_p=0
     read -r pos_i pos_p pos_paused < "$tmpdir/tts.pos" 2>/dev/null
@@ -2916,7 +3541,7 @@ tts_mode() {
 }
 
 tts_preview() {   # one sample sentence with the current engine and voice
-  local sample say_voice="" play_cmd pre_idx=-1 pre_pid=""
+  local sample say_voice="" espeak_voice="" play_cmd pre_idx=-1 pre_pid="" why
   case "$lang" in
     fr) sample="Voici comment je vais vous lire les articles." ;;
     de) sample="So werde ich Ihnen die Artikel vorlesen." ;;
@@ -2930,8 +3555,13 @@ tts_preview() {   # one sample sentence with the current engine and voice
   plain_screen; printf '\n  %s%s%s\n' "$dim" "$sample" "$reset"; printf '\033[?25l'
   tts_cache_reset; sents=("$sample"); tts_n=1
   play_cmd=$(tts_play_cmd); [[ "$tts_engine" == say ]] && say_voice=$(tts_say_voice)
+  [[ "$tts_engine" == espeak* ]] && espeak_voice=$(tts_espeak_voice)
   [[ "$tts_engine" == kokoro ]] && tts_synth 0
-  tts_speak_idx 0 || { printf '  %scould not speak the sample%s\n' "$warn" "$reset"; sleep 2; }
+  if ! tts_speak_idx 0; then
+    why=$(grep -v '^[[:space:]]*$' "$tmpdir/tts.err" 2>/dev/null | tail -n 1)
+    printf '\n  %scould not speak the sample%s%s\n\n  %spress a key%s' "$warn" "${why:+: $why}" "$reset" "$dim" "$reset"
+    read_key
+  fi
   tts_cache_reset
   return 0
 }
@@ -2950,18 +3580,16 @@ save_setting() {   # KEY VALUE -> KEY="VALUE" replaced or appended in the config
 
 say_voice_list() {   # the Apple voices installed for the article language
   printf 'auto\tthe system voice, or the first voice of the article language\n'
-  say -v '?' 2>/dev/null | awk -v l="$lang" '
-    match($0, / [a-z][a-z][a-z]?_[A-Z][A-Z]+ /) {
+  say -v '?' 2>/dev/null | awk -v l="$(say_lang)" '
+    match($0, / [a-z][a-z][a-z]?_([A-Z][A-Z]+|[0-9][0-9][0-9]) /) {
       name = substr($0, 1, RSTART - 1); gsub(/ +$/, "", name)
       code = substr($0, RSTART + 1, RLENGTH - 2)
       if (index(code, l "_") == 1) print name "\t" code }'
   printf 'More voices…\topens System Settings: Accessibility > Spoken Content > System voice > Manage voices\n'
 }
 piper_voice_list() {   # Piper's catalogue for the language (15 s at most), else a built-in list
-  local w=0 lp
-  "$py" -m piper.download_voices > "$tmpdir/piper_voices" 2>/dev/null & lp=$!
-  while kill -0 "$lp" 2>/dev/null && (( w < 15 )); do sleep 1; w=$(( w + 1 )); done
-  kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null
+  curl -fsSL -m 15 https://huggingface.co/rhasspy/piper-voices/resolve/main/voices.json 2>/dev/null \
+    | jq -r 'keys[]' > "$tmpdir/piper_voices" 2>/dev/null
   if grep -q "^${lang}_" "$tmpdir/piper_voices" 2>/dev/null; then grep "^${lang}_" "$tmpdir/piper_voices"; return; fi
   case "$lang" in
     en) printf '%s\n' en_US-lessac-medium en_US-amy-medium en_US-ryan-high en_US-hfc_female-medium en_US-hfc_male-medium en_GB-alan-medium en_GB-cori-high en_GB-jenny_dioco-medium ;;
@@ -2982,7 +3610,6 @@ kokoro_voice_list() {
     it) printf '%s\n' if_sara im_nicola ;;
     pt) printf '%s\n' pf_dora pm_alex pm_santa ;;
     hi) printf '%s\n' hf_alpha hf_beta hm_omega hm_psi ;;
-    ja) printf '%s\n' jf_alpha jf_gongitsune jf_nezumi jf_tebukuro jm_kumo ;;
     zh) printf '%s\n' zf_xiaobei zf_xiaoni zf_xiaoxiao zf_xiaoyi zm_yunjian zm_yunxi zm_yunxia zm_yunyang ;;
     *)  echo af_heart ;;
   esac
@@ -3301,23 +3928,46 @@ bookmarks_menu() {
 }
 
 # --- small actions --------------------------------------------------------------------------------
-open_url() {
-  [[ -n "$1" ]] || return 0
-  if command -v open >/dev/null 2>&1; then open "$1" >/dev/null 2>&1
-  elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1
+open_url() {   # <url>: 0 when a browser was asked to open it, 1 when nothing here can
+  [[ -n "$1" ]] || return 1
+  case "$OSTYPE" in     # elsewhere "open" can be openvt (Debian, Ubuntu); over ssh it is the far Mac's screen
+    darwin*) [[ -z "${SSH_TTY:-}${SSH_CONNECTION:-}" ]] || return 1; open "$1" >/dev/null 2>&1; return ;;
+  esac
+  if [[ -n "${WSL_DISTRO_NAME:-}" ]] || grep -qi microsoft /proc/version 2>/dev/null; then   # WSL: the Windows browser
+    if command -v wslview >/dev/null 2>&1 && wslview "$1" >/dev/null 2>&1; then return 0; fi
+    if command -v explorer.exe >/dev/null 2>&1; then explorer.exe "$1" >/dev/null 2>&1; return 0; fi   # exits 1 even when it worked
   fi
+  [[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v xdg-open >/dev/null 2>&1 || return 1   # ssh, console: no browser here
+  # detached: xdg-open may wait for the browser, and the browser must outlive the reader
+  if command -v setsid >/dev/null 2>&1; then ( setsid xdg-open "$1" </dev/null >/dev/null 2>&1 & )
+  else ( xdg-open "$1" </dev/null >/dev/null 2>&1 & ); fi
+  return 0
 }
-copy_link() {
+copy_link() {   # the system's clipboard when a tool for it works here, else the terminal's (OSC 52)
+  local ok=1 b
   [[ -n "$a_url" ]] || return 0
-  if command -v pbcopy >/dev/null 2>&1; then printf '%s' "$a_url" | pbcopy
-  elif command -v wl-copy >/dev/null 2>&1; then printf '%s' "$a_url" | wl-copy
-  elif command -v xclip >/dev/null 2>&1; then printf '%s' "$a_url" | xclip -selection clipboard
-  else printf '\033]52;c;%s\a' "$(printf '%s' "$a_url" | base64 | tr -d '\n')"; fi
-  set_msg "link copied" 3
+  if [[ -z "${SSH_TTY:-}" ]] && command -v pbcopy >/dev/null 2>&1; then      # (over ssh, pbcopy is the far Mac's)
+    printf '%s' "$a_url" | pbcopy && ok=0
+  elif [[ -n "${WAYLAND_DISPLAY:-}" ]] && command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$a_url" | wl-copy >/dev/null 2>&1 && ok=0
+  fi
+  if (( ok )) && [[ -n "${DISPLAY:-}" ]]; then
+    if command -v xclip >/dev/null 2>&1; then printf '%s' "$a_url" | xclip -selection clipboard >/dev/null 2>&1 && ok=0
+    elif command -v xsel >/dev/null 2>&1; then printf '%s' "$a_url" | xsel -ib >/dev/null 2>&1 && ok=0; fi
+  fi
+  (( ok )) && command -v clip.exe >/dev/null 2>&1 && printf '%s' "$a_url" | clip.exe >/dev/null 2>&1 && ok=0     # WSL
+  if (( ok == 0 )); then set_msg "link copied" 3; return 0; fi
+  # many terminals take OSC 52, some ignore it: the link stays on screen too
+  b=$(printf '%s' "$a_url" | base64 | tr -d '\n')
+  if [[ -n "${TMUX:-}" ]] && printf '%s' "$a_url" | tmux load-buffer -w - 2>/dev/null; then :   # tmux 3.2+ passes it on
+  elif [[ -n "${STY:-}" ]]; then printf '\033P\033]52;c;%s\a\033\134' "$b"                 # through GNU screen
+  else printf '\033]52;c;%s\a' "$b"; fi
+  set_msg "link: $a_url  (sent to the terminal's clipboard, if it takes it)" 10
 }
 
 help_screen() {
-  local l r=2 m
+  local l r=2 m every="every minute"
+  (( auto_secs > 0 && auto_secs != 60 )) && every="every ${auto_secs} s"      # a starts it at 60 s when none is set
   local -a lines=(
     "${bold}Reading${reset}"
     "  $(kbd 'Space / Enter' 'next page; at the end, next article')"
@@ -3334,10 +3984,11 @@ help_screen() {
     "${bold}Listening and watching${reset}"
     "  $(kbd r 'read aloud, from the page on screen')     $(kbd R 'radio: read, then move on by itself')"
     "     ${dim}while reading:${reset} $(kbd Space 'pause')  $(kbd '← →' '15 s')  $(kbd '↑ ↓' 'page')  $(kbd g 'from the top')  $(kbd '+ −' 'speed')  $(kbd s 'stop')"
-    "  $(kbd a 'autoplay: a new article every few seconds')"
+    "  $(kbd a "autoplay: a new article ${every} (c sets the interval)")"
     ""
     "${bold}Other${reset}"
     "  $(kbd c 'settings')   $(kbd l 'open in the browser')   $(kbd y 'copy the link')   $(kbd q 'quit')"
+    "  $(kbd Ctrl-L 'draw the screen again')"
   )
   term_size
   m=$(( (cols - 76) / 2 )); (( m < 2 )) && m=2
@@ -3347,39 +3998,143 @@ help_screen() {
   read_key
 }
 
-doctor() {
-  local c sz="" p code t0
+doctor() {   # never installs anything, never asks
+  local c sz="" p v code t0 home o="" first=""
   printf 'wikirandom %s\n\n' "$version"
-  printf '%-12s %s%s\n' bash "$BASH_VERSION" "$([[ -n "${WIKI_NO_REEXEC:-}" ]] && printf '  (started by an older bash, re-executed)')"
+  p=$(real_path "$self"); v=$(cd "${p%/*}" 2>/dev/null && pwd -P) && p=$v/${p##*/}     # without the ".."
+  if [[ -L "$self" ]]; then printf '%-12s %s -> %s\n' program "$self" "$p"; else printf '%-12s %s\n' program "$p"; fi
+  if home=$(install_home); then
+    v=$(sed -n 's/^source=//p' "$home/.install-receipt")
+    printf '%-12s yes, into %s%s\n' install.sh "$home" "${v:+ (from $v)}"
+  else
+    printf '%-12s no (no .install-receipt beside it: --update and --uninstall do not apply)\n' install.sh
+  fi
+  o=""
+  while IFS= read -r p; do      # every copy the command name finds; the first one is what it runs
+    if [[ "$p" -ef "$self" ]]; then [[ "$o" == *"this file"* ]] && continue; v="this file"
+    else v=$(awk -F'"' '/^version="/ { print $2; exit }' "$p" 2>/dev/null); v="$p${v:+ ($v)}"; fi
+    o+="${o:+, }$v"; [[ -n "$first" ]] || first=$v
+  done < <(PATH=$user_path type -ap "${self##*/}" 2>/dev/null | awk '!seen[$0]++')
+  [[ -n "$first" && "$first" != "this file" ]] && o+="   (the first one runs, not this file)"
+  printf '%-12s %s: %s\n' "in PATH" "${self##*/}" "${o:-not found}"
+  v=""; [[ -n "${WIKI_NO_REEXEC:-}" ]] && v="  (started by an older bash, re-executed)"
+  [[ -n "$v" ]] && (( ! modern )) && v="  (WIKI_NO_REEXEC is set: no newer bash is looked for)"
+  printf '%-12s %s%s\n' bash "$BASH_VERSION" "$v"
   printf '%-12s %s\n' system "$(uname -srm 2>/dev/null)"
+  printf '%-12s %s\n' packages "$(pm_info)"
   printf '%-12s TERM=%s TERM_PROGRAM=%s LC_TERMINAL=%s TMUX=%s\n' terminal "${TERM:-}" "${TERM_PROGRAM:-}" "${LC_TERMINAL:-}" "${TMUX:+yes}"
+  [[ -n "${TMUX:-}" ]] && printf '%-12s %s   allow-passthrough: %s\n' tmux "$(tmux -V 2>/dev/null)" \
+    "$(tmux show -gv allow-passthrough 2>/dev/null || echo 'n/a (tmux < 3.3)')"
   { sz=$(stty size </dev/tty); } 2>/dev/null
   printf '%-12s stty: %s   tput: %sx%s   COLORFGBG=%s\n' window "${sz:-n/a}" "$(tput lines 2>/dev/null)" "$(tput cols 2>/dev/null)" "${COLORFGBG:-}"
-  printf '%-12s %s   LANG=%s LC_ALL=%s\n' locale "$(locale charmap 2>/dev/null)" "${LANG:-}" "${LC_ALL:-}"
-  detect_images
-  printf '%-12s %s (cell ratio %s)\n\n' pictures "$img_proto" "$cell_ratio"
-  for c in curl jq perl awk sed fold base64 pgrep stty brew chafa say afplay espeak-ng; do
-    p=$(command -v "$c" 2>/dev/null); printf '  %-10s %s\n' "$c" "${p:-—}"
+  printf '%-12s %s%s\n' background "${term_bg:-unknown}" "${term_bg_src:+ ($term_bg_src)}"
+  printf '%-12s %s   LANG=%s LC_ALL=%s LC_CTYPE=%s LC_NUMERIC=%s\n' locale "$(locale charmap 2>/dev/null)" \
+    "${LANG:-}" "${LC_ALL:-}" "${LC_CTYPE:-}" "${LC_NUMERIC:-}"
+  detect_images; v="${chafa_opts[*]:-}"; [[ -n "$v" ]] && v="   chafa $v"
+  [[ -t 1 || " iterm kitty chafa none " == *" ${WIKI_IMAGE_PROTOCOL:-auto} "* ]] || v+="   (output is not a terminal)"
+  printf '%-12s %s (cell ratio %s)%s\n' pictures "$img_proto" "$cell_ratio" "$v"
+  [[ -n "${img_hint:-}" ]] && printf '%-12s %s\n' '' "$img_hint"
+  printf '\n'
+  for c in curl jq perl awk sed fold base64 pgrep stty tput brew chafa say espeak-ng uv; do
+    p=$(command -v "$c" 2>/dev/null); v=""
+    if [[ -z "$p" && "$c" == uv ]]; then      # the one the voices downloaded (an older installer: in bin/)
+      for v in "$data_dir/uv/uv" "$data_dir/uv/bin/uv"; do [[ -x "$v" ]] && { p=$v; break; }; done; v=""
+    fi
+    case "$p:$c" in
+      ?*:curl)  v=$(curl --version 2>/dev/null | awk 'NR == 1 { print $2 }') ;;
+      ?*:jq)    v=$(jq --version 2>/dev/null | head -n 1) ;;
+      ?*:perl)  v=$(perl -e 'print $^V' 2>/dev/null) ;;
+      ?*:chafa) v=$(chafa --version 2>/dev/null | awk 'NR == 1 { print $NF }') ;;
+    esac
+    printf '  %-10s %s%s\n' "$c" "${p:-—}" "${v:+   $v}"
   done
-  printf '  %-10s %s\n' python "$("$py" --version 2>&1 | head -n 1) ($py)"
+  p=$(tts_play_cmd); v=""
+  if command -v pactl >/dev/null 2>&1; then
+    if pulse_answers; then v="   sound server: ok"; else v="   sound server: not answering (pactl info)"; fi
+  fi
+  printf '  %-10s %s%s\n' player "${p:-none (afplay, paplay, pw-play, aplay, ffplay or play)}" "$v"
+  o=""
+  for c in open xdg-open wslview explorer.exe pbcopy wl-copy xclip xsel clip.exe; do
+    p=$(command -v "$c" 2>/dev/null) || continue
+    v=$(real_path "$p"); v=${v##*/}
+    if [[ "$v" == "$c" ]]; then o+=" $c"; else o+=" $c (= $v)"; fi
+  done
+  o=${o# }; printf '  %-10s %s\n' open/copy "${o:-none (y copies through the terminal: OSC 52)}"
+  # on a Mac without the Command Line Tools, /usr/bin/python3 only opens the dialog that installs them
+  p=$(command -v "$py" 2>/dev/null)
+  if [[ -z "$p" ]]; then v="none ($py)"
+  elif [[ "$OSTYPE" == darwin* && "$p" == /usr/bin/python3 ]] && ! xcode-select -p >/dev/null 2>&1; then
+    v="none (/usr/bin/python3 needs the Command Line Tools)"; p=""
+  else v="$("$py" --version 2>&1 | head -n 1) ($py)"; fi
+  printf '  %-10s %s\n' python "$v"
   tts_resolve
   printf '  %-10s chosen: %s   reads “%s”: %s%s\n' voice "${tts_choice:-not chosen yet}" "$lang" "${tts_engine:-—}" "${tts_note:+   ($tts_note)}"
-  printf '  %-10s piper: %s   kokoro: %s\n\n' voices "$(py_has piper && echo installed || echo no)" "$(py_has kokoro soundfile && echo installed || echo no)"
+  if [[ -n "$p" ]]; then
+    printf '  %-10s piper: %s   kokoro: %s\n\n' voices "$(py_has piper && echo installed || echo no)" "$(py_has kokoro soundfile && echo installed || echo no)"
+  else printf '  %-10s piper: no   kokoro: no\n\n' voices; fi
   printf 'config       %s\n' "$config_file"
   [[ -r "$config_file" ]] && sed 's/^/  /' "$config_file"
   printf 'data         %s (history: %s, bookmarks: %s)\n\n' "$data_dir" \
          "$(count_lines "$history_file")" "$(count_lines "$bookmarks_file")"
   set_api; set_ua; build_page_props
   t0=$SECONDS
-  code=$(curl -sS --max-time 15 -o /dev/null -w '%{http_code}' -A "$ua" "$api?action=query&meta=siteinfo&format=json" 2>&1)
-  printf 'network      %s -> HTTP %s in %s s   contact: %s\n\n' "$api" "$code" "$(( SECONDS - t0 ))" "${contact:-not set (10 requests/min)}"
+  # the HTTP code and curl's complaint come out together: told apart by the marker before the code
+  v=$(curl -sS --max-time 15 -o /dev/null -w ' HTTP=%{http_code} ' -A "$ua" "$api?action=query&meta=siteinfo&format=json" 2>&1)
+  code=${v##* HTTP=}; code=${code%% *}
+  v=${v/ HTTP=$code /}; v=${v//[[:cntrl:]]/ }; v=${v# }; v=${v% }
+  if is_num "$code" && [[ "$code" != 000 ]]; then code="HTTP $code in $(( SECONDS - t0 )) s"
+  else code="unreachable (offline, a proxy or a firewall?)"; fi
+  printf 'network      %s -> %s   contact: %s\n' "$api" "$code" "${contact:-not set (10 requests/min)}"
+  [[ -n "$v" ]] && printf '%-12s %s\n' '' "${v:0:200}"
+  printf '\n'
   printf 'self-tests\n'
   IFS=$'\037' read -r c p sz <<< $'a\037\037c'
   printf '  %-28s %s\n' "field splitting" "$([[ "$c" == a && -z "$p" && "$sz" == c ]] && echo ok || echo FAILED)"
   c="héllo wörld"; printf '  %-28s %s\n' "character counting" "$([[ ${#c} -eq 11 ]] && echo ok || echo "FAILED (${#c})")"
   printf '  %-28s %s\n' "line drawing" "$([[ ${#hr} -eq 400 ]] && echo ok || echo "FAILED (${#hr})")"
   local -a e=(); printf '  %-28s %s\n' "empty arrays" "$(for c in "${e[@]}"; do :; done; echo ok)"
-  printf '  %-28s %s\n' "fast key timeouts" "$( (( modern )) && echo yes || echo 'no (bash 3.2: Esc answers after a second)')"
+  c=$(LC_ALL=C awk 'BEGIN { printf "%.1f", 1.5 }'); p=$(awk 'BEGIN { printf "%.1f", 1.5 }')
+  printf '  %-28s %s%s\n' "decimal point (awk)" "$([[ "$c" == 1.5 ]] && echo ok || echo "FAILED ($c)")" \
+         "$([[ "$p" == 1.5 ]] || echo "   (this locale writes $p; the reader prints decimals with LC_ALL=C)")"
+  printf '  %-28s %s\n' "jq features" "$(if ! command -v jq >/dev/null 2>&1; then echo 'no jq'
+    elif jq -n -e '(-1.2345|if . < 0 then -. else . end|.*1000+0.5|floor/1000) == 1.235 and ("a\tb"|test("\\t"))
+                  and ("x_y"|gsub("_";" ")) == "x y" and ([1,"a"]|@tsv) == "1\ta"' >/dev/null 2>&1; then echo ok
+    else echo "FAILED ($(jq --version 2>&1 | head -n 1))"; fi)"
+  printf '  %-28s %s\n' "perl Unicode" "$(if ! command -v perl >/dev/null 2>&1; then echo 'no perl: no tables, fact box or pictures in place'
+    else perl -CSD -Mutf8 -e 'print(("Éß" =~ /^\p{L}+$/ && lc("ÉΣ") eq "éσ") ? "ok" : "FAILED")' 2>/dev/null || echo FAILED; fi)"
+  printf '  %-28s %s\n' "fast key timeouts" "$( (( modern )) && echo yes || echo "no (bash ${BASH_VERSION%%(*}: Esc answers after a second)")"
+}
+
+real_path() {   # <file> -> its absolute path, symlinks followed (readlink -f: only macOS 12.3+)
+  local p=$1 t n=0
+  while [[ -L "$p" ]] && (( n++ < 40 )); do
+    t=$(readlink "$p") || break
+    case "$t" in /*) p=$t ;; *) case "$p" in */*) p=${p%/*}/$t ;; *) p=$t ;; esac ;; esac
+  done
+  case "$p" in /*) ;; *) p=$PWD/$p ;; esac
+  printf '%s\n' "$p"
+}
+install_home() {   # the folder install.sh installed this copy into (bin/, install.sh, .install-receipt)
+  local d; d=$(real_path "$self"); d=$(cd "${d%/*}" 2>/dev/null && pwd) || return 1     # without "." and ".." (./wikirandom)
+  [[ "$d" == ?*/bin && -f "${d%/bin}/.install-receipt" ]] || return 1
+  printf '%s\n' "${d%/bin}"
+}
+run_installer() {   # --update | --uninstall [--purge]: the work of the install.sh kept beside the program
+  local home repo
+  case "$*" in --update|--uninstall|"--uninstall --purge") ;; *) echo "usage: $prog --update | --uninstall [--purge]" >&2; return 2 ;; esac
+  if ! home=$(install_home); then
+    echo "$self was not installed by install.sh: ${1#--} it the way it was installed (git, Homebrew…)" >&2
+    [[ "$1" == --update ]] && echo "or install it with:  $install_cmd" >&2
+    return 1
+  fi
+  if [[ ! -f "$home/install.sh" ]]; then
+    repo=$(sed -n 's/^repo=//p' "$home/.install-receipt")
+    echo "the installer kept in $home is missing; run:" >&2
+    echo "  curl -fsSL https://raw.githubusercontent.com/${repo:-akgunumit/Wikipedia-CLI}/main/install.sh | sh -s -- --dir=\"$home\" $*" >&2
+    return 1
+  fi
+  unset WIKI_NO_REEXEC        # the installer runs the program with whatever bash it finds
+  PATH=$user_path WIKIRANDOM_HOME=$home exec sh "$home/install.sh" "$@"      # the PATH of the shell, not with the jq first
 }
 
 # --- navigation -----------------------------------------------------------------------------------
@@ -3453,6 +4208,9 @@ show_dir() {   # <directory> [new]: put that article on screen
   star_update
   layout_article
   auto_hold=0; auto_deadline=$(( SECONDS + auto_secs )); auto_cells=-1
+  if (( first_run )); then                 # the first start: said once the first article is on screen
+    first_run=0; set_msg "? lists every key — c opens the settings" 8; : >> "$history_file"
+  fi
   render_page
   if [[ "${2:-}" == new ]] && (( hist_max > 0 )); then
     printf '%s\t%s\t%s\t%s\n' "$(date +%s)" "$lang" "$a_title" "$a_desc" >> "$history_file"
@@ -3553,6 +4311,7 @@ handle_key() {   # returns 1 to quit
     UP|PGUP|k)   if (( pg > 0 )); then pg=$(( pg - 1 )); render_page; fi ;;
     HOME|g)      if (( pg != 0 )); then pg=0; render_page; fi ;;
     END|G)       if (( pg != n_pages - 1 && n_pages > 0 )); then pg=$(( n_pages - 1 )); render_page; fi ;;
+    $'\f')       term_size; relayout ;;                 # Ctrl-L: draw it all again (tmux wipes pictures when it redraws)
     n|N)         go_next || draw_status ;;
     o|O)         theme=""; go random || draw_status ;;
     t)           if pick_theme; then theme=$chosen; go "theme:$theme" || render_page; else render_page; fi ;;
@@ -3576,7 +4335,9 @@ handle_key() {   # returns 1 to quit
                  if (( lang_changed )); then lang_changed=0; build_page_props; spec_next; [[ "$spec" == like:* ]] && spec=random; go "$spec" || render_page
                  else maybe_prefetch; relayout; fi
                  tts_preload ;;
-    l|L)         open_url "$a_url"; set_msg "opened in the browser" 3; draw_status ;;
+    l|L)         if open_url "$a_url"; then set_msg "opened in the browser" 3
+                 elif [[ -n "$a_url" ]]; then set_msg "no browser here — the link: $a_url" 10; fi
+                 draw_status ;;
     y|Y)         copy_link; draw_status ;;
     '?')         help_screen; render_page ;;
     q|Q|EOF)     return 1 ;;
@@ -3632,7 +4393,8 @@ ask_contact() {   # asked once: who runs this reader? (Wikipedia's User-Agent po
            "Wikipedia asks programs to say who runs them. With an email address or a URL it allows" \
            "200 requests a minute instead of 10: the reader can then load the next article ahead," \
            "choose better random articles and fetch more pictures without running into the limit." \
-           "" "${dim}It is sent to Wikipedia only, in the User-Agent header. Enter alone skips; the settings (c) can change it.${reset}"; do
+           "" "${dim}It is sent only to Wikipedia's own servers (wikipedia.org, and wikimedia.org for the${reset}" \
+           "${dim}pictures), in the User-Agent header. Enter alone skips; the settings (c) can change it.${reset}"; do
     printf '\033[%d;3H%s' "$r" "$l"; r=$(( r + 1 ))
   done
   if prompt_line "Your email or URL:" ""; then
@@ -3666,7 +4428,7 @@ main() {
       --once|-1)            once=1 ;;
       --themes)             list_themes=1 ;;
       --settings)           open_settings=1 ;;
-      --clear-history)      : > "$history_file"; echo "history cleared ($history_file)"; exit 0 ;;
+      --clear-history)      [[ ! -e "$history_file" ]] || : > "$history_file"; echo "history cleared ($history_file)"; exit 0 ;;
       --search=*)           search_q="${1#--search=}" ;;
       --search|-q)          search_q="${2:-}"; shift ;;
       --autoplay)           auto_secs=60 ;;
@@ -3677,6 +4439,7 @@ main() {
       --setup-voice=*)      setup_voice="${1#--setup-voice=}" ;;
       --setup-voice)        setup_voice="${2:-}"; shift ;;
       --doctor)             setup_styles; doctor; exit 0 ;;
+      --update|--uninstall) run_installer "$@"; exit ;;
       --version)            echo "wikirandom $version"; exit 0 ;;
       -h|--help)            usage; show_config; exit 0 ;;
       --)                   shift; words+=("$@"); break ;;
@@ -3688,11 +4451,27 @@ main() {
   [[ -z "$search_q" && ${#words[@]} -gt 0 ]] && search_q="${words[*]}"
   if (( list_themes )); then load_themes; exit 0; fi
 
-  need_cmd curl curl || exit 1
-  need_cmd jq jq || exit 1
+  # installs are asked on the terminal; --once, pipes and cron are told what to run instead
+  (( ! once )) && [[ -t 0 && -t 1 ]] && install_ask=1
+  [[ -n "$setup_voice" ]] || unset WIKI_INSTALL_ASKED       # install.sh's "agreed already": for --setup-voice only
+  [[ -n "$setup_voice" ]] || offer_bash
+  need_cmd curl curl force || { echo "error: wikirandom cannot work without curl" >&2; exit 1; }
+  if ! need_cmd jq jq force; then
+    [[ -z "${pkg_mgr:-}" ]] && echo "(the installer can download a ready-made jq: $install_cmd)" >&2
+    echo "error: wikirandom cannot work without jq" >&2; exit 1
+  fi
+  # perl lays out the tables, the fact box, the pictures beside the text: asked once (not in --setup-voice)
+  if [[ -z "$setup_voice" ]] && (( ! have_perl && install_ask )) && [[ ! -e "$cache_dir/install_declined.perl" ]]; then
+    echo "perl lays out the tables, the fact box, the pictures beside the text and the sentence read aloud." >&2
+    if need_cmd perl; then have_perl=1
+    else mkdir -p "$cache_dir"; : > "$cache_dir/install_declined.perl"; echo "going on without them" >&2; sleep 2; fi
+  fi
   mkdir -p "$config_dir" "$cache_dir" "$data_dir"
   if [[ -n "$setup_voice" ]]; then
+    # asked for in so many words (install.sh runs it with no stdin): what it needs is asked on the terminal
+    [[ -t 2 ]] && { : </dev/tty; } 2>/dev/null && install_ask=1
     tts_install "$setup_voice" force || exit 1
+    tts_need_player || true          # a WAV player too (Linux), or the command for one
     save_setting WIKI_TTS "$setup_voice"
     printf '\ndone — reading aloud will use %s (saved in %s)\n' "$setup_voice" "$config_file"
     exit 0
@@ -3737,7 +4516,6 @@ main() {
   fi
   if [[ -z "$contact" && -z "${WIKI_CONTACT_ASKED:-}" ]]; then ask_contact; fi
   render_page
-  (( first_run )) && { set_msg "? lists every key — c opens the settings" 8; draw_status; }
   next_size_check=$(( SECONDS + 2 ))
   if [[ -n "$search_q" ]]; then
     search_menu "$search_q" || render_page
@@ -3747,6 +4525,11 @@ main() {
     go "theme:$theme" || draw_status
   else
     go random || draw_status
+  fi
+  # what pictures would need in this terminal (detect_images), said once (each hint), when nothing else is
+  if (( ! first_run )) && [[ -n "${img_hint:-}" ]] && ! grep -qxF -- "$img_hint" "$cache_dir/img_hint_shown" 2>/dev/null &&
+     { [[ -z "$msg" ]] || (( SECONDS >= msg_until )); }; then
+    set_msg "$img_hint" 10; draw_status; printf '%s\n' "$img_hint" >> "$cache_dir/img_hint_shown"
   fi
   tts_preload
   if (( want_radio )) && [[ -n "$cur_dir" ]]; then radio=1; read_aloud || exit 0; fi
